@@ -15,8 +15,8 @@ use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
     CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
-    ConnectionState, Effects, QueryEvent, QueryResult, QueryState, ResultColumn, SchemaEntry,
-    SqlValue, SslMode, TableEntry, TableKind,
+    ConnectionState, EditAction, EditOutcome, EditSet, Effects, QueryEvent, QueryResult,
+    QueryState, ResultColumn, SchemaEntry, SqlValue, SslMode, TableEntry, TableKind,
 };
 
 pub enum AppEvent {
@@ -24,6 +24,7 @@ pub enum AppEvent {
     Catalog(CatalogEvent),
     Browse(BrowseEvent),
     Query(u64, QueryEvent),
+    Edit(EditOutcome),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("connected", scene_connected),
     ("connected-catalog", scene_connected_catalog),
     ("browsing", scene_browsing),
+    ("editing", scene_editing),
     ("query-results", scene_query_results),
     ("tabs", scene_tabs),
     ("autocomplete", scene_autocomplete),
@@ -165,6 +167,11 @@ pub struct State {
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
     pub browse: BrowseState,
     pub browse_table: rune_kit::TableState,
+    pub edits: EditSet,
+    pub editing_cell: Option<(usize, usize)>,
+    pub cell_edit: TextEdit,
+    pub pk_column: String,
+    pub edit_error: Option<String>,
     pub tabs: Vec<QueryTab>,
     pub active_tab: Option<u64>,
     pub next_tab_id: u64,
@@ -218,6 +225,11 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
         browse: BrowseState::Hidden,
         browse_table: rune_kit::TableState::new().key("browse-table"),
+        edits: EditSet::new(),
+        editing_cell: None,
+        cell_edit: TextEdit::default(),
+        pk_column: String::new(),
+        edit_error: None,
         tabs: vec![QueryTab::new_tab(1)],
         active_tab: Some(1),
         next_tab_id: 2,
@@ -272,6 +284,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             AppEvent::Catalog(event) => step_catalog(s, event),
             AppEvent::Browse(event) => step_browse(s, event),
             AppEvent::Query(tab, event) => step_query(s, tab, event),
+            AppEvent::Edit(outcome) => step_edit(s, outcome),
         };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
@@ -310,6 +323,11 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     } else if left_active {
         catalog_changed = step_catalog(s, CatalogEvent::Clear);
         browse_changed = step_browse(s, BrowseEvent::Close);
+        s.edits.rollback();
+        s.edit_error = None;
+        s.editing_cell = None;
+        s.cell_edit = TextEdit::default();
+        s.pk_column.clear();
         query_changed = clear_query_tabs(s);
     }
     s.conn != before || catalog_changed || browse_changed || query_changed
@@ -653,12 +671,17 @@ fn step_browse(s: &mut State, event: BrowseEvent) -> bool {
     let _ = s.browse.step(event);
     if s.browse != before && matches!(s.browse, BrowseState::Hidden) {
         s.browse_table = rune_kit::TableState::new().key("browse-table");
+        s.edits.rollback();
+        s.edit_error = None;
+        s.editing_cell = None;
+        s.cell_edit = TextEdit::default();
+        s.pk_column.clear();
     }
     s.browse != before
 }
 
 pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
-    let (columns, order_by) = {
+    let (columns, order_by, pk_column) = {
         let CatalogState::Loaded(catalog) = &s.catalog else {
             return;
         };
@@ -674,12 +697,19 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
             .iter()
             .map(|column| column.name.clone())
             .collect();
-        let order_by = table
+        let primary_keys: Vec<&str> = table
             .columns
             .iter()
-            .find(|column| column.primary_key)
-            .map(|column| column.name.clone());
-        (columns, order_by)
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.as_str())
+            .collect();
+        let order_by = primary_keys.first().map(|name| (*name).to_string());
+        let pk_column = if table.kind == TableKind::Table && primary_keys.len() == 1 {
+            primary_keys[0].to_string()
+        } else {
+            String::new()
+        };
+        (columns, order_by, pk_column)
     };
     if let Some(id) = s.active_tab {
         let _ = step_query(s, id, QueryEvent::Clear);
@@ -687,9 +717,231 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
     if !step_browse(s, BrowseEvent::Open(target.clone(), offset)) {
         return;
     }
+    s.edits.rollback();
+    s.edit_error = None;
+    s.editing_cell = None;
+    s.cell_edit = TextEdit::default();
+    s.pk_column = pk_column;
     if let Some(handle) = s.db.as_ref() {
         handle.browse(target, columns, order_by, offset, PAGE_SIZE);
     }
+}
+
+fn step_edit(s: &mut State, outcome: EditOutcome) -> bool {
+    match outcome {
+        EditOutcome::Clean => false,
+        EditOutcome::Applied {
+            failed: Some(message),
+            ..
+        } => {
+            s.edit_error = Some(message);
+            true
+        }
+        EditOutcome::Applied {
+            failed: None, ..
+        } => {
+            s.edits.rollback();
+            s.edit_error = None;
+            s.editing_cell = None;
+            s.cell_edit = TextEdit::default();
+            if let BrowseState::Loaded(target, offset, _) = &s.browse {
+                let target = target.clone();
+                let offset = *offset;
+                open_browse(s, target, offset);
+            }
+            true
+        }
+    }
+}
+
+fn value_to_edit_text(value: &SqlValue) -> String {
+    match value {
+        SqlValue::Null => "NULL".into(),
+        SqlValue::Bool(value) => value.to_string(),
+        SqlValue::Int(value) => value.to_string(),
+        SqlValue::Float(value) => value.to_string(),
+        SqlValue::Text(value) | SqlValue::Other(value) => value.clone(),
+        SqlValue::Bytes(bytes) => {
+            let mut out = String::from("\\x");
+            for byte in bytes {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+    }
+}
+
+fn parse_cell_edit(text: &str, current: Option<&SqlValue>, type_name: &str) -> SqlValue {
+    if text == "NULL" {
+        return SqlValue::Null;
+    }
+    let int_column = matches!(current, Some(SqlValue::Int(_)))
+        || matches!(type_name, "int2" | "int4" | "int8" | "smallint" | "integer" | "bigint");
+    if int_column {
+        if let Ok(value) = text.trim().parse::<i64>() {
+            return SqlValue::Int(value);
+        }
+    }
+    let float_column = matches!(current, Some(SqlValue::Float(_)))
+        || matches!(type_name, "float4" | "float8" | "real" | "double precision");
+    if float_column {
+        if let Ok(value) = text.trim().parse::<f64>() {
+            return SqlValue::Float(value);
+        }
+    }
+    let bool_column = matches!(current, Some(SqlValue::Bool(_)))
+        || matches!(type_name, "bool" | "boolean");
+    if bool_column {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" => return SqlValue::Bool(true),
+            "false" | "f" | "0" => return SqlValue::Bool(false),
+            _ => {}
+        }
+    }
+    SqlValue::Text(text.to_string())
+}
+
+pub fn begin_cell_edit(s: &mut State, row: usize, col: usize) {
+    if s.pk_column.is_empty() {
+        return;
+    }
+    let seed = {
+        let BrowseState::Loaded(_, _, page) = &s.browse else {
+            return;
+        };
+        let Some(pk_idx) = page
+            .result
+            .columns
+            .iter()
+            .position(|column| column.name == s.pk_column)
+        else {
+            return;
+        };
+        let Some(row_values) = page.result.rows.get(row) else {
+            return;
+        };
+        let Some(column) = page.result.columns.get(col) else {
+            return;
+        };
+        let Some(row_pk) = row_values.get(pk_idx) else {
+            return;
+        };
+        let pending = s.edits.actions().iter().rev().find_map(|action| match action {
+            EditAction::SetCell {
+                row_pk: pk,
+                column: col_name,
+                new_value,
+            } if pk == row_pk && col_name == &column.name => Some(new_value),
+            _ => None,
+        });
+        let Some(value) = pending.or_else(|| row_values.get(col)) else {
+            return;
+        };
+        value_to_edit_text(value)
+    };
+    s.cell_edit = TextEdit::new(seed);
+    s.editing_cell = Some((row, col));
+}
+
+pub fn confirm_cell_edit(s: &mut State) {
+    let Some((row, col)) = s.editing_cell else {
+        return;
+    };
+    let (row_pk, column_name, new_value) = {
+        let BrowseState::Loaded(_, _, page) = &s.browse else {
+            cancel_cell_edit(s);
+            return;
+        };
+        let Some(pk_idx) = page
+            .result
+            .columns
+            .iter()
+            .position(|column| column.name == s.pk_column)
+        else {
+            cancel_cell_edit(s);
+            return;
+        };
+        let Some(column) = page.result.columns.get(col) else {
+            cancel_cell_edit(s);
+            return;
+        };
+        let Some(row_pk) = page
+            .result
+            .rows
+            .get(row)
+            .and_then(|values| values.get(pk_idx))
+            .cloned()
+        else {
+            cancel_cell_edit(s);
+            return;
+        };
+        let current = page
+            .result
+            .rows
+            .get(row)
+            .and_then(|values| values.get(col));
+        let new_value = parse_cell_edit(&s.cell_edit.text, current, &column.type_name);
+        (row_pk, column.name.clone(), new_value)
+    };
+    s.edits.record(EditAction::SetCell {
+        row_pk,
+        column: column_name,
+        new_value,
+    });
+    s.editing_cell = None;
+    s.cell_edit = TextEdit::default();
+}
+
+pub fn cancel_cell_edit(s: &mut State) {
+    s.editing_cell = None;
+    s.cell_edit = TextEdit::default();
+}
+
+pub fn cell_edit_key(s: &mut State, ev: &KeyEvent) -> bool {
+    match ev.key {
+        Key::Escape => {
+            cancel_cell_edit(s);
+            true
+        }
+        Key::Enter => {
+            confirm_cell_edit(s);
+            true
+        }
+        Key::Tab => {
+            confirm_cell_edit(s);
+            false
+        }
+        _ => false,
+    }
+}
+
+pub fn commit_edits(s: &mut State) {
+    if !s.edits.is_dirty() || s.pk_column.is_empty() {
+        return;
+    }
+    let Some(handle) = s.db.as_ref() else {
+        return;
+    };
+    let BrowseState::Loaded(target, _, _) = &s.browse else {
+        return;
+    };
+    let target = target.clone();
+    let pk_column = s.pk_column.clone();
+    let edits = s.edits.set_cells();
+    if edits.is_empty() {
+        return;
+    }
+    s.editing_cell = None;
+    s.cell_edit = TextEdit::default();
+    s.edit_error = None;
+    handle.apply_edits(target, pk_column, edits);
+}
+
+pub fn rollback_edits(s: &mut State) {
+    s.edits.rollback();
+    s.edit_error = None;
+    s.editing_cell = None;
+    s.cell_edit = TextEdit::default();
 }
 
 pub fn browse_prev(s: &mut State) {
@@ -972,6 +1224,7 @@ fn sample_catalog() -> Catalog {
 
 fn scene_browsing(s: &mut State) {
     scene_connected_catalog(s);
+    s.pk_column = "id".into();
     let result = QueryResult {
         columns: vec![
             ResultColumn {
@@ -1002,6 +1255,20 @@ fn scene_browsing(s: &mut State) {
             total_rows: 3,
         },
     );
+}
+
+fn scene_editing(s: &mut State) {
+    scene_browsing(s);
+    s.edits.record(EditAction::SetCell {
+        row_pk: SqlValue::Int(1),
+        column: "name".into(),
+        new_value: SqlValue::Text("ada-edited".into()),
+    });
+    s.edits.record(EditAction::SetCell {
+        row_pk: SqlValue::Int(3),
+        column: "name".into(),
+        new_value: SqlValue::Text("linus-edited".into()),
+    });
 }
 
 fn scene_query_results(s: &mut State) {
@@ -1284,6 +1551,72 @@ mod tests {
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);
         }
+    }
+
+    fn double_click_key(rt: &mut Runtime<State>, key: &str) {
+        let mut last = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing keyed element {key}"));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            let next = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("missing keyed element {key}"));
+            let stable = (next.0 - last.0).abs() < 0.01 && (next.1 - last.1).abs() < 0.01;
+            last = next;
+            if stable {
+                break;
+            }
+        }
+        let (x, y) = last;
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn edit_items_seed_sql() -> &'static str {
+        "DROP VIEW IF EXISTS grimo_edit_view;
+         DROP TABLE IF EXISTS grimo_edit_items;
+         CREATE TABLE grimo_edit_items (
+             id BIGINT PRIMARY KEY,
+             label TEXT NOT NULL,
+             flag BOOLEAN
+         );
+         INSERT INTO grimo_edit_items (id, label, flag) VALUES
+             (0, 'item-0', true),
+             (1, 'item-1', false),
+             (2, 'item-2', true);"
+    }
+
+    fn wait_browse_page(rt: &mut Runtime<State>, offset: u64) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match &rt.state.browse {
+                BrowseState::Loaded(_, got, _) if *got == offset => break,
+                BrowseState::Failed(_, message) => panic!("browse failed: {message}"),
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for browse page {offset}, state {:?}",
+                rt.state.browse
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn open_live_browse(rt: &mut Runtime<State>, node_key: &str) {
+        click_key(rt, "conn-1");
+        click_key(rt, "connect");
+        wait_catalog_loaded(rt);
+        click_key(rt, node_key);
+        wait_browse_page(rt, 0);
     }
 
     fn test_runtime(state: State) -> Runtime<State> {
@@ -2421,6 +2754,297 @@ mod tests {
         let tab = rt.state.current_tab().expect("active tab");
         assert_eq!(tab.edit.text, "SELECT");
         assert_eq!(tab.completion, CompletionState::Hidden);
+    }
+
+    static EDIT_DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn live_cell_edit_commit_applies_pending_cells_atomically() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(edit_items_seed_sql())
+            .expect("seed edit items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_edit_items");
+        assert_eq!(rt.state.pk_column, "id");
+        assert_eq!(rt.state.edits.actions().len(), 0);
+
+        double_click_key(&mut rt, "cell-0-label");
+        assert_eq!(rt.state.editing_cell, Some((0, 1)));
+        assert_eq!(rt.state.cell_edit.text, "item-0");
+        assert!(rt.find("cell-editor").is_some());
+        replace_into(&mut rt, "cell-editor", "edited-zero");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editing_cell, None);
+        assert_eq!(rt.state.edits.actions().len(), 1);
+        assert_eq!(
+            rt.state.edits.actions()[0],
+            EditAction::SetCell {
+                row_pk: SqlValue::Int(0),
+                column: "label".into(),
+                new_value: SqlValue::Text("edited-zero".into()),
+            }
+        );
+
+        double_click_key(&mut rt, "cell-2-label");
+        assert_eq!(rt.state.editing_cell, Some((2, 1)));
+        replace_into(&mut rt, "cell-editor", "edited-two");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editing_cell, None);
+        assert_eq!(rt.state.edits.actions().len(), 2);
+        assert_eq!(
+            rt.state.edits.actions()[1],
+            EditAction::SetCell {
+                row_pk: SqlValue::Int(2),
+                column: "label".into(),
+                new_value: SqlValue::Text("edited-two".into()),
+            }
+        );
+
+        rt.frame(1.0 / 60.0);
+        let pending_view = rt.accessibility_json().to_string();
+        assert!(pending_view.contains("edited-zero"), "{pending_view}");
+        assert!(pending_view.contains("edited-two"), "{pending_view}");
+        assert!(!pending_view.contains("item-0"), "{pending_view}");
+        assert!(!pending_view.contains("item-2"), "{pending_view}");
+        assert!(pending_view.contains("2 pending"), "{pending_view}");
+        assert!(rt.find("commit-edits").is_some());
+        assert!(rt.find("rollback-edits").is_some());
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+            if let Some(message) = &rt.state.edit_error {
+                panic!("commit failed: {message}");
+            }
+            let refreshed = match &rt.state.browse {
+                BrowseState::Loaded(_, 0, page) if page.result.rows.len() == 3 => {
+                    page.result.rows[0][1] == SqlValue::Text("edited-zero".into())
+                        && page.result.rows[2][1] == SqlValue::Text("edited-two".into())
+                }
+                _ => false,
+            };
+            if refreshed && rt.state.edits.is_clean() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for commit refresh, browse {:?}, edits {:?}",
+                rt.state.browse,
+                rt.state.edits.actions()
+            );
+        }
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+        assert!(rt.state.edit_error.is_none());
+        assert!(rt.find("commit-edits").is_none());
+        let refreshed_view = rt.accessibility_json().to_string();
+        assert!(refreshed_view.contains("edited-zero"), "{refreshed_view}");
+        assert!(refreshed_view.contains("edited-two"), "{refreshed_view}");
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_edit_items ORDER BY id", &[])
+            .expect("query committed rows");
+        let got: Vec<(i64, String)> = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "edited-zero".to_string()),
+                (1, "item-1".to_string()),
+                (2, "edited-two".to_string()),
+            ]
+        );
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP VIEW IF EXISTS grimo_edit_view; DROP TABLE IF EXISTS grimo_edit_items;")
+            .expect("cleanup edit items");
+    }
+
+    #[test]
+    fn live_cell_edit_rollback_discards_pending_cells() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(edit_items_seed_sql())
+            .expect("seed edit items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_edit_items");
+        double_click_key(&mut rt, "cell-0-label");
+        replace_into(&mut rt, "cell-editor", "edited-zero");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edits.actions().len(), 1);
+        assert!(rt.find("rollback-edits").is_some());
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "rollback-edits");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+        assert!(rt.state.edit_error.is_none());
+        assert!(rt.find("commit-edits").is_none());
+        assert!(rt.find("rollback-edits").is_none());
+        let view_text = rt.accessibility_json().to_string();
+        assert!(view_text.contains("item-0"), "{view_text}");
+        assert!(!view_text.contains("edited-zero"), "{view_text}");
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_edit_items ORDER BY id", &[])
+            .expect("query rolled-back rows");
+        let got: Vec<(i64, String)> = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "item-0".to_string()),
+                (1, "item-1".to_string()),
+                (2, "item-2".to_string()),
+            ]
+        );
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP VIEW IF EXISTS grimo_edit_view; DROP TABLE IF EXISTS grimo_edit_items;")
+            .expect("cleanup edit items");
+    }
+
+    #[test]
+    fn live_cell_edit_commit_failure_keeps_edits_dirty() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(edit_items_seed_sql())
+            .expect("seed edit items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_edit_items");
+        double_click_key(&mut rt, "cell-0-label");
+        replace_into(&mut rt, "cell-editor", "NULL");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.edits.actions()[0],
+            EditAction::SetCell {
+                row_pk: SqlValue::Int(0),
+                column: "label".into(),
+                new_value: SqlValue::Null,
+            }
+        );
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rt.state.edit_error.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for failed commit, browse {:?}, edits {:?}",
+                rt.state.browse,
+                rt.state.edits.actions()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        rt.frame(1.0 / 60.0);
+        let message = rt.state.edit_error.clone().expect("edit error");
+        assert!(
+            message.to_lowercase().contains("null"),
+            "unexpected failure message: {message}"
+        );
+        assert!(rt.state.edits.is_dirty());
+        assert_eq!(rt.state.edits.actions().len(), 1);
+        assert!(rt.find("edit-error").is_some());
+        assert!(rt.find("commit-edits").is_some());
+        let error_view = rt.accessibility_json().to_string();
+        assert!(error_view.to_lowercase().contains("null"), "{error_view}");
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_edit_items ORDER BY id", &[])
+            .expect("query rows after failed commit");
+        let got: Vec<(i64, String)> = rows
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "item-0".to_string()),
+                (1, "item-1".to_string()),
+                (2, "item-2".to_string()),
+            ]
+        );
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "rollback-edits");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+        assert!(rt.state.edit_error.is_none());
+        assert!(rt.find("edit-error").is_none());
+        let cleared_view = rt.accessibility_json().to_string();
+        assert!(cleared_view.contains("item-0"), "{cleared_view}");
+        assert!(!cleared_view.contains("NULL"), "{cleared_view}");
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP VIEW IF EXISTS grimo_edit_view; DROP TABLE IF EXISTS grimo_edit_items;")
+            .expect("cleanup edit items");
+    }
+
+    #[test]
+    fn live_view_browse_is_read_only() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(&format!(
+                "{} CREATE VIEW grimo_edit_view AS SELECT id, label FROM grimo_edit_items;",
+                edit_items_seed_sql()
+            ))
+            .expect("seed edit view");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_edit_view");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.pk_column, "");
+        assert!(rt.state.editing_cell.is_none());
+        assert!(rt.find("browse-read-only").is_some());
+        assert!(rt.find("cell-0-id").is_none());
+        assert!(rt.find("cell-0-label").is_none());
+        assert!(rt.find("commit-edits").is_none());
+        let view_text = rt.accessibility_json().to_string();
+        assert!(view_text.contains("read-only"), "{view_text}");
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP VIEW IF EXISTS grimo_edit_view; DROP TABLE IF EXISTS grimo_edit_items;")
+            .expect("cleanup edit view");
     }
 
     #[test]

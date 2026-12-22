@@ -3,14 +3,16 @@
 
 use std::borrow::Cow;
 
-use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, row, text};
+use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
     Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
     SidebarRow, SidebarSection, Spinner, Table, TabStrip, TableColumn, TextField, TextInput, Tree,
 };
 
-use crate::model::{BrowseState, CatalogState, ConnectionState, QueryResult, QueryState, SqlValue};
+use crate::model::{
+    BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState, SqlValue,
+};
 use crate::{CompletionState, SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -592,6 +594,23 @@ fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
         .min_h(0.0)
 }
 
+fn browse_header(s: &State, heading: String, k: &rune_kit::Kit) -> El {
+    let mut header = row()
+        .key("browse-header")
+        .gap(8.0)
+        .center_y()
+        .child(text(heading).font(k.ty.ui).color(k.c.text_muted));
+    if !matches!(s.browse, BrowseState::Hidden) && s.pk_column.is_empty() {
+        header = header.child(
+            text("read-only")
+                .key("browse-read-only")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    header
+}
+
 fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
     let shell = |heading: String| {
         col()
@@ -600,7 +619,7 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             .min_w(0.0)
             .min_h(0.0)
             .gap(12.0)
-            .child(text(heading).font(k.ty.ui).color(k.c.text_muted))
+            .child(browse_header(s, heading, k))
     };
     match &s.browse {
         BrowseState::Hidden => col().key("browse-pane"),
@@ -641,8 +660,9 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             for column in &page.result.columns {
                 table = table.column(TableColumn::new(column.name.clone(), column.name.clone()));
             }
+            let cell_k = k.clone();
             let grid = table
-                .cell(|s: &State, row_idx, column_id| {
+                .cell(move |s: &State, row_idx, column_id| {
                     let BrowseState::Loaded(_, offset, page) = &s.browse else {
                         return Cell::text("");
                     };
@@ -659,15 +679,83 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     else {
                         return Cell::text("");
                     };
-                    match page
-                        .result
-                        .rows
-                        .get(row_idx)
-                        .and_then(|row| row.get(column_idx))
-                    {
-                        None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
-                        Some(value) => Cell::text(format_value(value)),
+                    let Some(row) = page.result.rows.get(row_idx) else {
+                        return Cell::text("");
+                    };
+                    let editable = !s.pk_column.is_empty();
+                    let row_pk = editable
+                        .then(|| {
+                            page.result
+                                .columns
+                                .iter()
+                                .position(|column| column.name == s.pk_column)
+                                .and_then(|pk_idx| row.get(pk_idx))
+                        })
+                        .flatten();
+                    if editable && s.editing_cell == Some((row_idx, column_idx)) {
+                        let editor = TextInput::new(&s.cell_edit)
+                            .label(format!("Edit {column_id}"))
+                            .width(None)
+                            .on_edit(|s: &mut State| &mut s.cell_edit)
+                            .on_key_preview(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+                                crate::cell_edit_key(s, ev)
+                            })
+                            .on_blur(|s: &mut State, _: &mut Tx| crate::confirm_cell_edit(s))
+                            .build(&cell_k)
+                            .key("cell-editor");
+                        return Cell::el(editor);
                     }
+                    let pending = match row_pk {
+                        Some(pk) if editable => {
+                            s.edits.actions().iter().rev().find_map(|action| match action {
+                                EditAction::SetCell {
+                                    row_pk,
+                                    column,
+                                    new_value,
+                                } if row_pk == pk && column == column_id => Some(new_value),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    };
+                    let (display, is_null) = match pending.or_else(|| row.get(column_idx)) {
+                        None | Some(SqlValue::Null) => ("NULL".to_string(), true),
+                        Some(value) => (format_value(value), false),
+                    };
+                    if !editable {
+                        return if is_null {
+                            Cell::text(display).muted()
+                        } else {
+                            Cell::text(display)
+                        };
+                    }
+                    let color = if pending.is_some() {
+                        cell_k.c.warning.fg
+                    } else if is_null {
+                        cell_k.c.text_muted
+                    } else {
+                        cell_k.c.text_base
+                    };
+                    let content = text(display.clone())
+                        .font(cell_k.ty.body)
+                        .color(color)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0);
+                    let target = el()
+                        .key(format!("cell-{row_idx}-{column_id}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                            crate::begin_cell_edit(s, row_idx, column_idx);
+                            tx.focus_when_shown("cell-editor", false);
+                        })
+                        .child(content);
+                    let mut cell = Cell::el(target);
+                    if pending.is_some() {
+                        cell = cell.label(format!("{display} pending"));
+                    }
+                    cell
                 })
                 .build(s, k)
                 .grow(1.0)
@@ -704,9 +792,44 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                         .key("browse-next"),
                 );
 
-            shell(format!("{}.{}", target.schema, target.name))
-                .child(grid)
-                .child(pagination)
+            let mut pane = shell(format!("{}.{}", target.schema, target.name));
+            if s.edits.is_dirty() {
+                let edit_bar = row()
+                    .key("edit-bar")
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(format!("{} pending", s.edits.actions().len()))
+                            .key("pending-count")
+                            .font(k.ty.small_medium)
+                            .color(k.c.warning.fg),
+                    )
+                    .child(
+                        Button::new("Commit")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(|s: &mut State| crate::commit_edits(s))
+                            .build(k)
+                            .key("commit-edits"),
+                    )
+                    .child(
+                        Button::new("Rollback")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut State| crate::rollback_edits(s))
+                            .build(k)
+                            .key("rollback-edits"),
+                    );
+                pane = pane.child(edit_bar);
+            }
+            if let Some(message) = &s.edit_error {
+                pane = pane.child(
+                    text(message.clone())
+                        .key("edit-error")
+                        .font(k.ty.small)
+                        .color(k.c.danger.fg)
+                        .wrap(),
+                );
+            }
+            pane.child(grid).child(pagination)
         }
     }
 }

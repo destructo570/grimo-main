@@ -769,6 +769,15 @@ pub enum EditAction {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    Applied {
+        committed: usize,
+        failed: Option<String>,
+    },
+    Clean,
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct EditSet {
     actions: Vec<EditAction>,
@@ -802,6 +811,24 @@ impl EditSet {
 
     pub fn is_clean(&self) -> bool {
         self.actions.is_empty()
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.is_clean()
+    }
+
+    pub fn set_cells(&self) -> Vec<(SqlValue, String, SqlValue)> {
+        self.actions
+            .iter()
+            .filter_map(|action| match action {
+                EditAction::SetCell {
+                    row_pk,
+                    column,
+                    new_value,
+                } => Some((row_pk.clone(), column.clone(), new_value.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn rollback(&mut self) {

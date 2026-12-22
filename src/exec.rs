@@ -11,8 +11,8 @@ use postgres::{Client, NoTls};
 use crate::AppEvent;
 use crate::model::{
     Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
-    ConnectionConfig, ConnectionInfo, QueryEvent, QueryResult, SchemaEntry, TableEntry, TableKind,
-    columns_from_statement, rows_from_pg,
+    ConnectionConfig, ConnectionInfo, EditOutcome, QueryEvent, QueryResult, SchemaEntry,
+    SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
 };
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
@@ -31,6 +31,11 @@ pub enum DbCommand {
     Execute {
         tab: u64,
         sql: String,
+    },
+    ApplyEdits {
+        target: BrowseTarget,
+        pk_column: String,
+        edits: Vec<(SqlValue, String, SqlValue)>,
     },
 }
 
@@ -66,6 +71,19 @@ impl DbHandle {
 
     pub fn execute(&self, tab: u64, sql: String) {
         let _ = self.commands.send(DbCommand::Execute { tab, sql });
+    }
+
+    pub fn apply_edits(
+        &self,
+        target: BrowseTarget,
+        pk_column: String,
+        edits: Vec<(SqlValue, String, SqlValue)>,
+    ) {
+        let _ = self.commands.send(DbCommand::ApplyEdits {
+            target,
+            pk_column,
+            edits,
+        });
     }
 }
 
@@ -129,6 +147,24 @@ pub fn spawn_worker(
                                 Err(message) => AppEvent::Query(tab, QueryEvent::Failed(message)),
                             };
                             send_event(&thread_events, event, &thread_waker);
+                        }
+                        Ok(DbCommand::ApplyEdits {
+                            target,
+                            pk_column,
+                            edits,
+                        }) => {
+                            let outcome = apply_edits(
+                                &mut client,
+                                &thread_config,
+                                &target,
+                                &pk_column,
+                                &edits,
+                            );
+                            send_event(
+                                &thread_events,
+                                AppEvent::Edit(outcome),
+                                &thread_waker,
+                            );
                         }
                     }
                 }
@@ -274,6 +310,105 @@ fn load_page(
     match outcome {
         Ok(result) => result,
         Err(_) => Err("browse worker panicked".into()),
+    }
+}
+
+enum SqlParam<'a> {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Text(&'a String),
+    Bytes(&'a Vec<u8>),
+    NullText,
+}
+
+static NULL_TEXT: Option<String> = None;
+
+impl<'a> SqlParam<'a> {
+    fn new(value: &'a SqlValue) -> Self {
+        match value {
+            SqlValue::Int(value) => SqlParam::Int(*value),
+            SqlValue::Float(value) => SqlParam::Float(*value),
+            SqlValue::Bool(value) => SqlParam::Bool(*value),
+            SqlValue::Text(value) | SqlValue::Other(value) => SqlParam::Text(value),
+            SqlValue::Bytes(value) => SqlParam::Bytes(value),
+            SqlValue::Null => SqlParam::NullText,
+        }
+    }
+
+    fn as_sql(&self) -> &(dyn postgres::types::ToSql + Sync) {
+        match self {
+            SqlParam::Int(value) => value,
+            SqlParam::Float(value) => value,
+            SqlParam::Bool(value) => value,
+            SqlParam::Text(value) => value,
+            SqlParam::Bytes(value) => value,
+            SqlParam::NullText => &NULL_TEXT,
+        }
+    }
+}
+
+fn apply_edits(
+    client: &mut Client,
+    config: &ConnectionConfig,
+    target: &BrowseTarget,
+    pk_column: &str,
+    edits: &[(SqlValue, String, SqlValue)],
+) -> EditOutcome {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> EditOutcome {
+        if edits.is_empty() {
+            return EditOutcome::Clean;
+        }
+        let relation = format!(
+            "{}.{}",
+            quote_ident(&target.schema),
+            quote_ident(&target.name)
+        );
+        let pk_ident = quote_ident(pk_column);
+        let mut tx = match client.transaction() {
+            Ok(tx) => tx,
+            Err(err) => {
+                return EditOutcome::Applied {
+                    committed: 0,
+                    failed: Some(redact_error(&err, config)),
+                };
+            }
+        };
+        let mut committed = 0usize;
+        for (row_pk, column, new_value) in edits {
+            let sql = format!(
+                "UPDATE {relation} SET {} = $1 WHERE {pk_ident} = $2",
+                quote_ident(column)
+            );
+            let new_param = SqlParam::new(new_value);
+            let pk_param = SqlParam::new(row_pk);
+            if let Err(err) = tx.execute(sql.as_str(), &[new_param.as_sql(), pk_param.as_sql()]) {
+                let message = redact_error(&err, config);
+                let _ = tx.rollback();
+                return EditOutcome::Applied {
+                    committed: 0,
+                    failed: Some(message),
+                };
+            }
+            committed += 1;
+        }
+        match tx.commit() {
+            Ok(()) => EditOutcome::Applied {
+                committed,
+                failed: None,
+            },
+            Err(err) => EditOutcome::Applied {
+                committed: 0,
+                failed: Some(redact_error(&err, config)),
+            },
+        }
+    }));
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => EditOutcome::Applied {
+            committed: 0,
+            failed: Some("edit worker panicked".into()),
+        },
     }
 }
 
