@@ -7,16 +7,16 @@ use std::collections::BTreeMap;
 use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
-    Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
-    SidebarRow, SidebarSection, Spinner, Switch, Table, TabStrip, TableColumn, TextField,
-    TextInput, Tree,
+    Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, GraphNode, NodeGraph, NodeRenderCtx,
+    Select, Sidebar, SidebarHeader, SidebarRow, SidebarSection, Spinner, Switch, Table, TabStrip,
+    TableColumn, TextField, TextInput, Tree,
 };
 
 use crate::export::ExportFormat;
 use crate::import;
 use crate::model::{
-    BrowsePage, BrowseState, CatalogState, ConnectionConfig, ConnectionState, EditAction,
-    QueryResult, QueryState, SqlValue, Tunnel,
+    BrowsePage, BrowseState, CatalogState, ColumnEntry, ConnectionConfig, ConnectionState,
+    EditAction, QueryResult, QueryState, SqlValue, Tunnel,
 };
 use crate::{
     CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode, State,
@@ -122,13 +122,34 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
+        let catalog_ready = matches!(s.catalog, CatalogState::Loaded(_));
         let mut schema = col()
             .key("schema-section")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .gap(6.0)
-            .child(text("Schema").font(k.ty.ui).color(k.c.text_muted));
+            .child(
+                row()
+                    .key("schema-header")
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Schema")
+                            .font(k.ty.ui)
+                            .color(k.c.text_muted)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("ERD")
+                            .variant(ButtonVariant::Neutral)
+                            .disabled(!catalog_ready)
+                            .on_press(|s: &mut State| crate::open_erd(s))
+                            .build(k)
+                            .key("open-erd"),
+                    ),
+            );
         match &s.catalog {
             CatalogState::Loaded(_) => {
                 let tree = Tree::new(
@@ -139,9 +160,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .name("Schema")
                 .on_select(|s: &mut State, id: &str, _: &mut Tx| {
                     let target = {
-                        let CatalogState::Loaded(catalog) = &s.catalog else {
+                        let CatalogState::Loaded(snapshot) = &s.catalog else {
                             return;
                         };
+                        let catalog = &snapshot.catalog;
                         catalog
                             .iter()
                             .flat_map(|schema| {
@@ -319,7 +341,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(status);
 
     let main_pane = if matches!(s.conn, ConnectionState::Connected(_)) {
-        query_pane(s, k, &mut layer)
+        if s.erd_open {
+            erd_pane(s, cx, k)
+        } else {
+            query_pane(s, k, &mut layer)
+        }
     } else {
         status_pane
     };
@@ -665,7 +691,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .as_ref()
             .map(|target| format!("{}.{}", target.schema, target.name));
         let catalog_tables: Vec<String> = match &s.catalog {
-            CatalogState::Loaded(catalog) => catalog
+            CatalogState::Loaded(snapshot) => snapshot
+                .catalog
                 .iter()
                 .flat_map(|schema| {
                     schema
@@ -679,7 +706,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         };
         let table_options: Vec<&str> = catalog_tables.iter().map(String::as_str).collect();
         let target_columns: Vec<String> = match (&s.catalog, &dialog.target) {
-            (CatalogState::Loaded(catalog), Some(target)) => catalog
+            (CatalogState::Loaded(snapshot), Some(target)) => snapshot
+                .catalog
                 .iter()
                 .find(|schema| schema.name == target.schema)
                 .and_then(|schema| {
@@ -1652,6 +1680,180 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             pane.child(grid).child(pagination)
         }
     }
+}
+
+fn erd_pane(s: &State, cx: &Cx<State>, k: &rune_kit::Kit) -> El {
+    let viewport = cx.layout_size("erd-graph").unwrap_or([800.0, 560.0]);
+    let mut tables: BTreeMap<String, Vec<ColumnEntry>> = BTreeMap::new();
+    if let CatalogState::Loaded(snapshot) = &s.catalog {
+        for schema in &snapshot.catalog {
+            for table in &schema.tables {
+                tables.insert(
+                    format!("{}.{}", schema.name, table.name),
+                    table.columns.clone(),
+                );
+            }
+        }
+    }
+    let mut graph = NodeGraph::new(|s: &mut State| &mut s.erd)
+        .key("erd-graph")
+        .label("Entity relationship diagram")
+        .read_only(false)
+        .edge_width(1.5)
+        .port_hit_size(26.0)
+        .show_edge_labels(false)
+        .node_view(move |node, ctx, k| {
+            let columns = tables
+                .get(node.id.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            table_card(node, ctx, k, columns)
+        })
+        .build(&s.erd, viewport, k);
+    fix_erd_graph_a11y(&mut graph);
+    col()
+        .key("erd-pane")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(k.c.bg_base)
+        .px(24.0)
+        .py(18.0)
+        .gap(12.0)
+        .child(
+            row()
+                .key("erd-header")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text("Entity relationship diagram")
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_base)
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Back")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| crate::close_erd(s))
+                        .build(k)
+                        .key("close-erd"),
+                ),
+        )
+        .child(graph)
+}
+
+/// Works around the upstream node graph's focusable role="group" containers: the WCAG audit
+/// flags focusable non-interactive roles. The canvas acts as an application region and each node
+/// is an item in that region.
+fn fix_erd_graph_a11y(el: &mut El) {
+    if let Some(key) = el.key_ref() {
+        if key == "erd-graph" {
+            el.set_role("application");
+        } else if key.starts_with("erd-graph:node:") {
+            el.set_role("listitem");
+        }
+    }
+    for child in &mut el.children {
+        fix_erd_graph_a11y(child);
+    }
+}
+
+fn table_card(
+    node: &GraphNode,
+    ctx: NodeRenderCtx,
+    k: &rune_kit::Kit,
+    columns: &[ColumnEntry],
+) -> El {
+    let [w, h] = node.size;
+    let border_width = if ctx.selected || ctx.dragging { 1.5 } else { 1.0 };
+    let border_color = if ctx.selected || ctx.dragging {
+        k.c.border_focus
+    } else {
+        k.c.border_base
+    };
+    let header = row()
+        .w_full()
+        .h(30.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .child(
+            text(node.title.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .shrink()
+                .nowrap()
+                .truncate()
+                .unselectable(),
+        );
+    let divider = el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden();
+    let mut body = col().w_full().gap(0.0).py(4.0);
+    for column in columns.iter().take(crate::ERD_VISIBLE_COLUMNS) {
+        let mut info = row().w_full().h(20.0).px(10.0).gap(6.0).center_y();
+        if column.primary_key {
+            info = info.child(
+                text("PK")
+                    .font(k.ty.small_medium)
+                    .color(k.c.icon_accent)
+                    .nowrap()
+                    .unselectable(),
+            );
+        }
+        info = info
+            .child(
+                text(column.name.clone())
+                    .font(k.ty.mono)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .shrink()
+                    .nowrap()
+                    .truncate()
+                    .unselectable(),
+            )
+            .child(
+                text(column.data_type.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .nowrap()
+                    .truncate()
+                    .unselectable(),
+            );
+        body = body.child(info);
+    }
+    if columns.len() > crate::ERD_VISIBLE_COLUMNS {
+        let more = format!("+{} more", columns.len() - crate::ERD_VISIBLE_COLUMNS);
+        body = body.child(
+            el().w_full().h(16.0).px(10.0).child(
+                text(more)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .nowrap()
+                    .unselectable(),
+            ),
+        );
+    }
+    el().size(w, h)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(border_width, border_color)
+        .hover_border(if ctx.selected {
+            k.c.border_focus
+        } else {
+            k.c.border_strong
+        })
+        .clip_soft(0.0)
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .child(header)
+                .child(divider)
+                .child(body),
+        )
 }
 
 fn format_value(value: &SqlValue) -> String {

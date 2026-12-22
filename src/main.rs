@@ -8,20 +8,25 @@ mod model;
 mod store;
 mod view;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{AppSpec, Key, KeyEvent, Mods, TextEdit, Tx};
+use rune_kit::{
+    EdgeMarkers, GraphEdge, GraphNode, NodeGraphState, PortEndpoint, PortSide, PortSpec,
+};
 
 use export::ExportFormat;
 use store::{HistoryEntry, SavedQuery};
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
-    CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
-    ConnectionState, EditAction, EditOutcome, EditSet, Effects, QueryEvent, QueryResult,
-    QueryState, ResultColumn, SchemaEntry, SqlValue, SslMode, TableEntry, TableKind, Tunnel,
+    CatalogSnapshot, CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig,
+    ConnectionInfo, ConnectionState, EditAction, EditOutcome, EditSet, Effects, ForeignKey,
+    QueryEvent, QueryResult, QueryState, ResultColumn, SchemaEntry, SqlValue, SslMode, TableEntry,
+    TableKind, Tunnel,
 };
 
 pub enum AppEvent {
@@ -69,6 +74,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("saved", scene_saved),
     ("import", scene_import),
     ("grouped", scene_grouped),
+    ("erd", scene_erd),
 ];
 
 pub struct TunnelDraft {
@@ -300,6 +306,8 @@ pub struct State {
     pub conn: ConnectionState,
     pub catalog: CatalogState,
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
+    pub erd: rune_kit::NodeGraphState,
+    pub erd_open: bool,
     pub browse: BrowseState,
     pub browse_table: rune_kit::TableState,
     pub edits: EditSet,
@@ -388,6 +396,8 @@ fn state_from(
         conn: ConnectionState::Disconnected,
         catalog: CatalogState::NotLoaded,
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
+        erd: rune_kit::NodeGraphState::new(),
+        erd_open: false,
         browse: BrowseState::Hidden,
         browse_table: rune_kit::TableState::new().key("browse-table"),
         edits: EditSet::new(),
@@ -868,7 +878,7 @@ pub fn refresh_completion(s: &mut State) {
             return;
         };
         let catalog = match &s.catalog {
-            CatalogState::Loaded(catalog) => Some(catalog),
+            CatalogState::Loaded(snapshot) => Some(&snapshot.catalog),
             _ => None,
         };
         match suggestions_for(catalog, &tab.edit.text, tab.edit.focus) {
@@ -993,9 +1003,10 @@ fn step_browse(s: &mut State, event: BrowseEvent) -> bool {
 
 pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
     let (columns, order_by, pk_column) = {
-        let CatalogState::Loaded(catalog) = &s.catalog else {
+        let CatalogState::Loaded(snapshot) = &s.catalog else {
             return;
         };
+        let catalog = &snapshot.catalog;
         let Some(table) = catalog
             .iter()
             .find(|schema| schema.name == target.schema)
@@ -1036,6 +1047,119 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
     if let Some(handle) = s.db.as_ref() {
         handle.browse(target, columns, order_by, offset, PAGE_SIZE);
     }
+}
+
+const ERD_GRID_COLUMNS: usize = 4;
+const ERD_GRID_SPACING_X: f32 = 260.0;
+const ERD_GRID_SPACING_Y: f32 = 180.0;
+pub(crate) const ERD_NODE_WIDTH: f32 = 220.0;
+pub(crate) const ERD_VISIBLE_COLUMNS: usize = 12;
+
+/// Deterministic initial ERD layout: a 4-column grid ordered by schema then table name, with each
+/// row centered around the world origin (the graph camera defaults to centering the world origin).
+/// A real auto-layout (force-directed or layered) is a later refinement.
+fn erd_layout(index: usize, total: usize) -> [f32; 2] {
+    let column = index % ERD_GRID_COLUMNS;
+    let row = index / ERD_GRID_COLUMNS;
+    let row_count = total.div_ceil(ERD_GRID_COLUMNS).max(1);
+    let count_in_row = if row + 1 == row_count {
+        total - row * ERD_GRID_COLUMNS
+    } else {
+        ERD_GRID_COLUMNS
+    };
+    let row_width = (count_in_row.saturating_sub(1)) as f32 * ERD_GRID_SPACING_X + ERD_NODE_WIDTH;
+    let left = -row_width / 2.0;
+    let centered_row = row as f32 - (row_count as f32 - 1.0) / 2.0;
+    [
+        left + column as f32 * ERD_GRID_SPACING_X,
+        centered_row * ERD_GRID_SPACING_Y,
+    ]
+}
+
+pub(crate) fn erd_node_height(column_count: usize) -> f32 {
+    let visible = column_count.min(ERD_VISIBLE_COLUMNS);
+    let more = if column_count > ERD_VISIBLE_COLUMNS {
+        16.0
+    } else {
+        0.0
+    };
+    40.0 + visible as f32 * 20.0 + more
+}
+
+pub fn open_erd(s: &mut State) {
+    let CatalogState::Loaded(snapshot) = &s.catalog else {
+        return;
+    };
+    let mut tables: Vec<(&SchemaEntry, &TableEntry)> = snapshot
+        .catalog
+        .iter()
+        .flat_map(|schema| schema.tables.iter().map(move |table| (schema, table)))
+        .collect();
+    tables.sort_by(|a, b| (&a.0.name, &a.1.name).cmp(&(&b.0.name, &b.1.name)));
+    let foreign_keys = &snapshot.foreign_keys;
+    let mut graph = NodeGraphState::new().with_default_edge_markers(EdgeMarkers::directed());
+    for (index, (schema, table)) in tables.iter().enumerate() {
+        let node_id = format!("{}.{}", schema.name, table.name);
+        let mut outgoing: BTreeSet<&str> = BTreeSet::new();
+        let mut incoming: BTreeSet<&str> = BTreeSet::new();
+        for fk in foreign_keys {
+            if fk.from_schema == schema.name && fk.from_table == table.name {
+                outgoing.insert(fk.from_column.as_str());
+            }
+            if fk.to_schema == schema.name && fk.to_table == table.name {
+                incoming.insert(fk.to_column.as_str());
+            }
+        }
+        let mut node = GraphNode::new(node_id, table.name.clone(), erd_layout(index, tables.len()))
+            .size(ERD_NODE_WIDTH, erd_node_height(table.columns.len()));
+        let mut added: BTreeSet<&str> = BTreeSet::new();
+        for column in &table.columns {
+            let name = column.name.as_str();
+            if outgoing.contains(name) {
+                node = node.port(
+                    PortSpec::output(name.to_string(), name.to_string()).side(PortSide::Left),
+                );
+                added.insert(name);
+            } else if incoming.contains(name) {
+                node = node.port(
+                    PortSpec::input(name.to_string(), name.to_string()).side(PortSide::Right),
+                );
+                added.insert(name);
+            }
+        }
+        for name in outgoing.iter().chain(incoming.iter()) {
+            if !table.columns.iter().any(|column| column.name == *name) && added.insert(*name)
+            {
+                if outgoing.contains(name) {
+                    node = node.port(
+                        PortSpec::output((*name).to_string(), (*name).to_string())
+                            .side(PortSide::Left),
+                    );
+                } else {
+                    node = node.port(
+                        PortSpec::input((*name).to_string(), (*name).to_string())
+                            .side(PortSide::Right),
+                    );
+                }
+            }
+        }
+        graph.add_node(node);
+    }
+    for (index, fk) in foreign_keys.iter().enumerate() {
+        let from_node = format!("{}.{}", fk.from_schema, fk.from_table);
+        let to_node = format!("{}.{}", fk.to_schema, fk.to_table);
+        graph.add_edge(GraphEdge::new(
+            format!("fk-{index}"),
+            PortEndpoint::new(from_node, fk.from_column.clone()),
+            PortEndpoint::new(to_node, fk.to_column.clone()),
+        ));
+    }
+    s.erd = graph;
+    s.erd_open = true;
+}
+
+pub fn close_erd(s: &mut State) {
+    s.erd_open = false;
 }
 
 fn step_edit(s: &mut State, outcome: EditOutcome) -> bool {
@@ -1400,9 +1524,10 @@ pub fn add_pending_row(s: &mut State) {
     let BrowseState::Loaded(target, _, _) = &s.browse else {
         return;
     };
-    let CatalogState::Loaded(catalog) = &s.catalog else {
+    let CatalogState::Loaded(snapshot) = &s.catalog else {
         return;
     };
+    let catalog = &snapshot.catalog;
     let Some(table) = catalog
         .iter()
         .find(|schema| schema.name == target.schema)
@@ -1531,11 +1656,13 @@ fn step_catalog(s: &mut State, event: CatalogEvent) -> bool {
     let _ = s.catalog.step(event);
     if s.catalog != before {
         match &s.catalog {
-            CatalogState::Loaded(catalog) => {
-                s.schema_tree = build_schema_tree(catalog);
+            CatalogState::Loaded(snapshot) => {
+                s.schema_tree = build_schema_tree(&snapshot.catalog);
             }
             _ => s.schema_tree.clear(),
         }
+        s.erd = rune_kit::NodeGraphState::new();
+        s.erd_open = false;
     }
     s.catalog != before
 }
@@ -1719,9 +1846,10 @@ pub fn set_import_delimiter(s: &mut State, value: &str) {
 
 pub fn set_import_target(s: &mut State, value: &str) {
     let target = {
-        let CatalogState::Loaded(catalog) = &s.catalog else {
+        let CatalogState::Loaded(snapshot) = &s.catalog else {
             return;
         };
+        let catalog = &snapshot.catalog;
         catalog
             .iter()
             .flat_map(|schema| {
@@ -1811,10 +1939,11 @@ pub fn run_import(s: &mut State) {
         return;
     };
     let table_columns: Vec<(String, String)> = {
-        let CatalogState::Loaded(catalog) = &s.catalog else {
+        let CatalogState::Loaded(snapshot) = &s.catalog else {
             set_import_status(s, ImportStatus::Error("Catalog is not loaded".into()));
             return;
         };
+        let catalog = &snapshot.catalog;
         let Some(table) = catalog
             .iter()
             .find(|schema| schema.name == target.schema)
@@ -2234,9 +2363,12 @@ fn scene_connected(s: &mut State) {
 
 fn scene_connected_catalog(s: &mut State) {
     scene_connected(s);
-    let catalog = sample_catalog();
-    s.schema_tree = build_schema_tree(&catalog);
-    s.catalog = CatalogState::Loaded(catalog);
+    let snapshot = CatalogSnapshot {
+        catalog: sample_catalog(),
+        foreign_keys: Vec::new(),
+    };
+    s.schema_tree = build_schema_tree(&snapshot.catalog);
+    s.catalog = CatalogState::Loaded(snapshot);
 }
 
 fn sample_catalog() -> Catalog {
@@ -2506,6 +2638,113 @@ fn scene_grouped(s: &mut State) {
         group: Some("Staging".into()),
     });
     s.next_conn_id = 3;
+}
+
+fn scene_erd(s: &mut State) {
+    scene_connected(s);
+    let snapshot = erd_sample_snapshot();
+    s.schema_tree = build_schema_tree(&snapshot.catalog);
+    s.catalog = CatalogState::Loaded(snapshot);
+    open_erd(s);
+}
+
+fn erd_sample_snapshot() -> CatalogSnapshot {
+    CatalogSnapshot {
+        catalog: vec![
+            SchemaEntry {
+                name: "public".into(),
+                tables: vec![
+                    TableEntry {
+                        name: "authors".into(),
+                        kind: TableKind::Table,
+                        columns: vec![
+                            ColumnEntry {
+                                name: "id".into(),
+                                data_type: "int8".into(),
+                                nullable: false,
+                                primary_key: true,
+                            },
+                            ColumnEntry {
+                                name: "name".into(),
+                                data_type: "text".into(),
+                                nullable: true,
+                                primary_key: false,
+                            },
+                        ],
+                    },
+                    TableEntry {
+                        name: "books".into(),
+                        kind: TableKind::Table,
+                        columns: vec![
+                            ColumnEntry {
+                                name: "id".into(),
+                                data_type: "int8".into(),
+                                nullable: false,
+                                primary_key: true,
+                            },
+                            ColumnEntry {
+                                name: "title".into(),
+                                data_type: "text".into(),
+                                nullable: false,
+                                primary_key: false,
+                            },
+                            ColumnEntry {
+                                name: "author_id".into(),
+                                data_type: "int8".into(),
+                                nullable: true,
+                                primary_key: false,
+                            },
+                        ],
+                    },
+                ],
+            },
+            SchemaEntry {
+                name: "sales".into(),
+                tables: vec![TableEntry {
+                    name: "reviews".into(),
+                    kind: TableKind::Table,
+                    columns: vec![
+                        ColumnEntry {
+                            name: "id".into(),
+                            data_type: "int8".into(),
+                            nullable: false,
+                            primary_key: true,
+                        },
+                        ColumnEntry {
+                            name: "book_id".into(),
+                            data_type: "int8".into(),
+                            nullable: false,
+                            primary_key: false,
+                        },
+                        ColumnEntry {
+                            name: "rating".into(),
+                            data_type: "int4".into(),
+                            nullable: true,
+                            primary_key: false,
+                        },
+                    ],
+                }],
+            },
+        ],
+        foreign_keys: vec![
+            ForeignKey {
+                from_schema: "public".into(),
+                from_table: "books".into(),
+                from_column: "author_id".into(),
+                to_schema: "public".into(),
+                to_table: "authors".into(),
+                to_column: "id".into(),
+            },
+            ForeignKey {
+                from_schema: "sales".into(),
+                from_table: "reviews".into(),
+                from_column: "book_id".into(),
+                to_schema: "public".into(),
+                to_table: "books".into(),
+                to_column: "id".into(),
+            },
+        ],
+    }
 }
 
 fn scene_import(s: &mut State) {
@@ -3340,9 +3579,10 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
 
-        let CatalogState::Loaded(catalog) = &rt.state.catalog else {
+        let CatalogState::Loaded(snapshot) = &rt.state.catalog else {
             unreachable!()
         };
+        let catalog = &snapshot.catalog;
         let public = catalog
             .iter()
             .find(|schema| schema.name == "public")
@@ -5584,7 +5824,236 @@ mod tests {
     }
 
     #[test]
+    fn erd_scene_builds_deterministic_cards_and_edges() {
+        let mut state = State::default();
+        scene_erd(&mut state);
+        assert!(state.erd_open);
+        assert_eq!(state.erd.nodes().len(), 3);
+        assert_eq!(state.erd.edges().len(), 2);
+        let positions: Vec<(&str, [f32; 2])> = state
+            .erd
+            .nodes()
+            .iter()
+            .map(|node| (node.id.as_str(), node.position))
+            .collect();
+        assert_eq!(
+            positions,
+            vec![
+                ("public.authors", [-370.0, 0.0]),
+                ("public.books", [-110.0, 0.0]),
+                ("sales.reviews", [150.0, 0.0]),
+            ]
+        );
+        assert!(state.erd.edges().iter().any(|edge| {
+            edge.from.node.as_str() == "public.books"
+                && edge.from.port.as_str() == "author_id"
+                && edge.to.node.as_str() == "public.authors"
+                && edge.to.port.as_str() == "id"
+        }));
+        assert!(state.erd.edges().iter().any(|edge| {
+            edge.from.node.as_str() == "sales.reviews"
+                && edge.from.port.as_str() == "book_id"
+                && edge.to.node.as_str() == "public.books"
+                && edge.to.port.as_str() == "id"
+        }));
+    }
+
+    #[test]
+    fn erd_closes_back_to_browse() {
+        let mut state = State::default();
+        scene_browsing(&mut state);
+        open_erd(&mut state);
+        let mut rt = test_runtime(state);
+        assert!(rt.state.erd_open);
+        assert!(rt.find("erd-pane").is_some(), "ERD pane should render");
+        assert!(rt.find("close-erd").is_some(), "ERD pane should show Back");
+        click_key(&mut rt, "close-erd");
+        assert!(!rt.state.erd_open, "Back closes the ERD pane");
+        assert!(rt.find("query-pane").is_some());
+        assert!(rt.find("browse-pane").is_some(), "browse pane returns");
+        assert!(rt.find("browse-table").is_some(), "browse table returns");
+    }
+
+    #[test]
+    fn erd_loads_foreign_keys_and_skips_multi_column_fks() {
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_erd_multi, grimo_erd_multi2, grimo_erd_reviews, grimo_erd_books, grimo_erd_authors CASCADE;
+                 CREATE TABLE grimo_erd_authors (id BIGINT PRIMARY KEY);
+                 CREATE TABLE grimo_erd_books (
+                     id BIGINT PRIMARY KEY,
+                     author_id BIGINT REFERENCES grimo_erd_authors(id)
+                 );
+                 CREATE TABLE grimo_erd_reviews (
+                     id BIGINT PRIMARY KEY,
+                     book_id BIGINT REFERENCES grimo_erd_books(id)
+                 );
+                 CREATE TABLE grimo_erd_multi2 (
+                     a BIGINT,
+                     b BIGINT,
+                     PRIMARY KEY (a, b)
+                 );
+                 CREATE TABLE grimo_erd_multi (
+                     a BIGINT,
+                     b BIGINT,
+                     c TEXT,
+                     PRIMARY KEY (a, b),
+                     FOREIGN KEY (a, b) REFERENCES grimo_erd_multi2(a, b)
+                 );",
+            )
+            .expect("seed ERD tables");
+
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        wait_catalog_loaded(&mut rt);
+        click_key(&mut rt, "open-erd");
+        assert!(rt.state.erd_open, "open-erd opens the ERD pane");
+
+        let CatalogState::Loaded(snapshot) = &rt.state.catalog else {
+            unreachable!()
+        };
+        let erd_fks: Vec<&ForeignKey> = snapshot
+            .foreign_keys
+            .iter()
+            .filter(|fk| {
+                fk.from_table.starts_with("grimo_erd_")
+                    || fk.to_table.starts_with("grimo_erd_")
+            })
+            .collect();
+        assert_eq!(
+            erd_fks.len(),
+            2,
+            "only single-column FKs should be catalogued: {erd_fks:?}"
+        );
+        assert!(
+            snapshot
+                .foreign_keys
+                .iter()
+                .all(|fk| fk.from_table != "grimo_erd_multi"
+                    && fk.to_table != "grimo_erd_multi2"),
+            "multi-column FK must be skipped"
+        );
+        let has_fk = |from_table: &str,
+                      from_column: &str,
+                      to_table: &str,
+                      to_column: &str| {
+            erd_fks.iter().any(|fk| {
+                fk.from_schema == "public"
+                    && fk.from_table == from_table
+                    && fk.from_column == from_column
+                    && fk.to_schema == "public"
+                    && fk.to_table == to_table
+                    && fk.to_column == to_column
+            })
+        };
+        assert!(has_fk(
+            "grimo_erd_books",
+            "author_id",
+            "grimo_erd_authors",
+            "id"
+        ));
+        assert!(has_fk(
+            "grimo_erd_reviews",
+            "book_id",
+            "grimo_erd_books",
+            "id"
+        ));
+
+        for id in [
+            "public.grimo_erd_authors",
+            "public.grimo_erd_books",
+            "public.grimo_erd_reviews",
+        ] {
+            let node = rt
+                .state
+                .erd
+                .node(&rune_kit::GraphNodeId::new(id))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "ERD missing node {id}, have {:?}",
+                        rt.state
+                            .erd
+                            .nodes()
+                            .iter()
+                            .map(|node| node.id.as_str())
+                            .collect::<Vec<_>>()
+                    )
+                });
+            if id == "public.grimo_erd_books" {
+                assert!(
+                    node.ports.iter().any(|port| port.id.as_str() == "author_id"),
+                    "books should expose author_id as an FK port"
+                );
+            }
+            if id == "public.grimo_erd_authors" {
+                assert!(
+                    node.ports.iter().any(|port| port.id.as_str() == "id"),
+                    "authors should expose id as a referenced port"
+                );
+            }
+        }
+
+        let erd_edges: Vec<&GraphEdge> = rt
+            .state
+            .erd
+            .edges()
+            .iter()
+            .filter(|edge| {
+                edge.from.node.as_str().starts_with("public.grimo_erd_")
+                    || edge.to.node.as_str().starts_with("public.grimo_erd_")
+            })
+            .collect();
+        assert_eq!(
+            erd_edges.len(),
+            2,
+            "expected exactly two ERD edges: {erd_edges:?}"
+        );
+        let has_edge = |from_node: &str,
+                        from_port: &str,
+                        to_node: &str,
+                        to_port: &str| {
+            erd_edges.iter().any(|edge| {
+                edge.from.node.as_str() == from_node
+                    && edge.from.port.as_str() == from_port
+                    && edge.to.node.as_str() == to_node
+                    && edge.to.port.as_str() == to_port
+            })
+        };
+        assert!(has_edge(
+            "public.grimo_erd_books",
+            "author_id",
+            "public.grimo_erd_authors",
+            "id"
+        ));
+        assert!(has_edge(
+            "public.grimo_erd_reviews",
+            "book_id",
+            "public.grimo_erd_books",
+            "id"
+        ));
+        for edge in &erd_edges {
+            let markers = rt.state.erd.resolved_edge_markers(&edge.id);
+            assert!(
+                markers.end().is_some(),
+                "edge {} should carry a directed end marker",
+                edge.id
+            );
+        }
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_erd_multi, grimo_erd_multi2, grimo_erd_reviews, grimo_erd_books, grimo_erd_authors CASCADE;",
+            )
+            .expect("cleanup ERD tables");
+    }
+
+    #[test]
     fn accessibility_audit_passes_in_every_scene() {
+        assert!(SCENES.iter().any(|(name, _)| *name == "erd"));
         assert!(SCENES.iter().any(|(name, _)| *name == "grouped"));
         assert!(SCENES.iter().any(|(name, _)| *name == "import"));
         assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));

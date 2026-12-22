@@ -281,6 +281,27 @@ pub struct ColumnEntry {
     pub primary_key: bool,
 }
 
+/// Single-column foreign key between two catalog tables.
+///
+/// Multi-column foreign keys are intentionally omitted from the catalog snapshot: a naive
+/// attribute join over `conkey`/`confkey` would produce a cross-product, and the ERD viewer
+/// currently draws only single-column relations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub from_schema: String,
+    pub from_table: String,
+    pub from_column: String,
+    pub to_schema: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub catalog: Catalog,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
 // ---------------------------------------------------------------------------
 // Catalog state machine
 // ---------------------------------------------------------------------------
@@ -289,14 +310,14 @@ pub struct ColumnEntry {
 pub enum CatalogState {
     NotLoaded,
     Loading,
-    Loaded(Catalog),
+    Loaded(CatalogSnapshot),
     Failed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogEvent {
     Load,
-    Loaded(Catalog),
+    Loaded(CatalogSnapshot),
     Failed(String),
     Clear,
 }
@@ -933,6 +954,13 @@ mod tests {
         }]
     }
 
+    fn sample_snapshot() -> CatalogSnapshot {
+        CatalogSnapshot {
+            catalog: sample_catalog(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
     fn assert_catalog_ignored(state: &mut CatalogState, event: CatalogEvent, path: &str) {
         let before = state.clone();
         let effects = state.step(event);
@@ -1173,7 +1201,7 @@ mod tests {
 
     #[test]
     fn catalog_legal_transitions() {
-        let catalog = sample_catalog();
+        let snapshot = sample_snapshot();
 
         let mut state = CatalogState::NotLoaded;
         let effects = state.step(CatalogEvent::Load);
@@ -1181,8 +1209,8 @@ mod tests {
         assert_eq!(effects, Effects::quiet());
 
         let mut state = CatalogState::Loading;
-        let effects = state.step(CatalogEvent::Loaded(catalog.clone()));
-        assert_eq!(state, CatalogState::Loaded(catalog.clone()));
+        let effects = state.step(CatalogEvent::Loaded(snapshot.clone()));
+        assert_eq!(state, CatalogState::Loaded(snapshot.clone()));
         assert_eq!(effects, Effects::quiet());
 
         let mut state = CatalogState::Loading;
@@ -1190,7 +1218,7 @@ mod tests {
         assert_eq!(state, CatalogState::Failed("boom".into()));
         assert_eq!(effects, Effects::quiet());
 
-        let mut state = CatalogState::Loaded(catalog.clone());
+        let mut state = CatalogState::Loaded(snapshot.clone());
         let effects = state.step(CatalogEvent::Load);
         assert_eq!(state, CatalogState::Loading);
         assert_eq!(effects, Effects::quiet());
@@ -1203,7 +1231,7 @@ mod tests {
         for mut state in [
             CatalogState::NotLoaded,
             CatalogState::Loading,
-            CatalogState::Loaded(catalog.clone()),
+            CatalogState::Loaded(snapshot.clone()),
             CatalogState::Failed("boom".into()),
         ] {
             let effects = state.step(CatalogEvent::Clear);
@@ -1214,11 +1242,11 @@ mod tests {
 
     #[test]
     fn catalog_illegal_transitions_are_ignored() {
-        let catalog = sample_catalog();
+        let snapshot = sample_snapshot();
 
         assert_catalog_ignored(
             &mut CatalogState::NotLoaded,
-            CatalogEvent::Loaded(catalog.clone()),
+            CatalogEvent::Loaded(snapshot.clone()),
             "NotLoaded + Loaded",
         );
         assert_catalog_ignored(
@@ -1232,18 +1260,18 @@ mod tests {
             "Loading + Load",
         );
         assert_catalog_ignored(
-            &mut CatalogState::Loaded(catalog.clone()),
-            CatalogEvent::Loaded(catalog.clone()),
+            &mut CatalogState::Loaded(snapshot.clone()),
+            CatalogEvent::Loaded(snapshot.clone()),
             "Loaded + Loaded",
         );
         assert_catalog_ignored(
-            &mut CatalogState::Loaded(catalog.clone()),
+            &mut CatalogState::Loaded(snapshot.clone()),
             CatalogEvent::Failed("late".into()),
             "Loaded + Failed",
         );
         assert_catalog_ignored(
             &mut CatalogState::Failed("boom".into()),
-            CatalogEvent::Loaded(catalog),
+            CatalogEvent::Loaded(snapshot),
             "Failed + Loaded",
         );
         assert_catalog_ignored(

@@ -25,14 +25,15 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::AppEvent;
 use crate::model::{
-    Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
-    ConnectionConfig, ConnectionInfo, EditAction, EditOutcome, QueryEvent, QueryResult,
-    SchemaEntry, SslMode, SqlValue, TableEntry, TableKind, Tunnel, columns_from_statement,
-    rows_from_pg,
+    Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, CatalogSnapshot,
+    ColumnEntry, ConnEvent, ConnectionConfig, ConnectionInfo, EditAction, EditOutcome,
+    ForeignKey, QueryEvent, QueryResult, SchemaEntry, SslMode, SqlValue, TableEntry, TableKind,
+    Tunnel, columns_from_statement, rows_from_pg,
 };
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
 const CATALOG_COLUMNS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS table, a.attname AS column, format_type(a.atttypid, a.atttypmod) AS data_type, NOT a.attnotnull AS nullable, EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p' AND a.attnum = ANY (p.conkey)) AS primary_key FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relkind IN ('r','v') AND a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2, a.attnum";
+const CATALOG_FOREIGN_KEYS_SQL: &str = "SELECT ns.nspname AS from_schema, cl.relname AS from_table, att.attname AS from_column, ns2.nspname AS to_schema, cl2.relname AS to_table, att2.attname AS to_column FROM pg_constraint con JOIN pg_class cl ON cl.oid = con.conrelid JOIN pg_namespace ns ON ns.oid = cl.relnamespace JOIN pg_class cl2 ON cl2.oid = con.confrelid JOIN pg_namespace ns2 ON ns2.oid = cl2.relnamespace JOIN pg_attribute att ON att.attrelid = cl.oid AND att.attnum = ANY (con.conkey) JOIN pg_attribute att2 ON att2.attrelid = cl2.oid AND att2.attnum = ANY (con.confkey) WHERE con.contype = 'f' AND array_length(con.conkey, 1) = 1 AND array_length(con.confkey, 1) = 1 ORDER BY 1, 2, 3, 4, 5, 6";
 
 pub enum DbCommand {
     Shutdown,
@@ -146,7 +147,9 @@ pub fn spawn_worker(
                         Ok(DbCommand::Shutdown) | Err(_) => break,
                         Ok(DbCommand::LoadCatalog) => {
                             let event = match load_catalog(&mut client, &thread_config) {
-                                Ok(catalog) => AppEvent::Catalog(CatalogEvent::Loaded(catalog)),
+                                Ok(snapshot) => {
+                                    AppEvent::Catalog(CatalogEvent::Loaded(snapshot))
+                                }
                                 Err(message) => AppEvent::Catalog(CatalogEvent::Failed(message)),
                             };
                             send_event(&thread_events, event, &thread_waker);
@@ -241,15 +244,24 @@ fn send_event(events: &Sender<AppEvent>, event: AppEvent, waker: &Option<rune::W
     }
 }
 
-fn load_catalog(client: &mut Client, config: &ConnectionConfig) -> Result<Catalog, String> {
-    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Catalog, String> {
+fn load_catalog(
+    client: &mut Client,
+    config: &ConnectionConfig,
+) -> Result<CatalogSnapshot, String> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<CatalogSnapshot, String> {
         let relations = client
             .query(CATALOG_RELATIONS_SQL, &[])
             .map_err(|err| redact_credentials(&err.to_string(), config))?;
         let columns = client
             .query(CATALOG_COLUMNS_SQL, &[])
             .map_err(|err| redact_credentials(&err.to_string(), config))?;
-        Ok(build_catalog(&relations, &columns))
+        let foreign_keys = client
+            .query(CATALOG_FOREIGN_KEYS_SQL, &[])
+            .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        Ok(CatalogSnapshot {
+            catalog: build_catalog(&relations, &columns),
+            foreign_keys: build_foreign_keys(&foreign_keys),
+        })
     }));
     match outcome {
         Ok(result) => result,
@@ -662,6 +674,39 @@ fn build_catalog(relations: &[postgres::Row], columns: &[postgres::Row]) -> Cata
         catalog[schema_idx].tables[table_idx].columns.push(column);
     }
     catalog
+}
+
+fn build_foreign_keys(rows: &[postgres::Row]) -> Vec<ForeignKey> {
+    let mut foreign_keys: Vec<ForeignKey> = rows
+        .iter()
+        .map(|row| ForeignKey {
+            from_schema: row.get("from_schema"),
+            from_table: row.get("from_table"),
+            from_column: row.get("from_column"),
+            to_schema: row.get("to_schema"),
+            to_table: row.get("to_table"),
+            to_column: row.get("to_column"),
+        })
+        .collect();
+    foreign_keys.sort_by(|a, b| {
+        (
+            &a.from_schema,
+            &a.from_table,
+            &a.from_column,
+            &a.to_schema,
+            &a.to_table,
+            &a.to_column,
+        )
+            .cmp(&(
+                &b.from_schema,
+                &b.from_table,
+                &b.from_column,
+                &b.to_schema,
+                &b.to_table,
+                &b.to_column,
+            ))
+    });
+    foreign_keys
 }
 
 enum TlsPlan {
