@@ -11,8 +11,8 @@ use postgres::{Client, NoTls};
 use crate::AppEvent;
 use crate::model::{
     Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
-    ConnectionConfig, ConnectionInfo, EditOutcome, QueryEvent, QueryResult, SchemaEntry,
-    SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
+    ConnectionConfig, ConnectionInfo, EditAction, EditOutcome, QueryEvent, QueryResult,
+    SchemaEntry, SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
 };
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
@@ -35,7 +35,7 @@ pub enum DbCommand {
     ApplyEdits {
         target: BrowseTarget,
         pk_column: String,
-        edits: Vec<(SqlValue, String, SqlValue)>,
+        edits: Vec<EditAction>,
     },
 }
 
@@ -77,7 +77,7 @@ impl DbHandle {
         &self,
         target: BrowseTarget,
         pk_column: String,
-        edits: Vec<(SqlValue, String, SqlValue)>,
+        edits: Vec<EditAction>,
     ) {
         let _ = self.commands.send(DbCommand::ApplyEdits {
             target,
@@ -348,12 +348,67 @@ impl<'a> SqlParam<'a> {
     }
 }
 
+fn execute_edit(
+    tx: &mut postgres::Transaction<'_>,
+    relation: &str,
+    pk_ident: &str,
+    edit: &EditAction,
+) -> Result<(), postgres::Error> {
+    match edit {
+        EditAction::SetCell {
+            row_pk,
+            column,
+            new_value,
+        } => {
+            let sql = format!(
+                "UPDATE {relation} SET {} = $1 WHERE {pk_ident} = $2",
+                quote_ident(column)
+            );
+            let new_param = SqlParam::new(new_value);
+            let pk_param = SqlParam::new(row_pk);
+            tx.execute(sql.as_str(), &[new_param.as_sql(), pk_param.as_sql()])?;
+        }
+        EditAction::DeleteRow { row_pk } => {
+            let sql = format!("DELETE FROM {relation} WHERE {pk_ident} = $1");
+            let pk_param = SqlParam::new(row_pk);
+            tx.execute(sql.as_str(), &[pk_param.as_sql()])?;
+        }
+        EditAction::AddRow { values } => {
+            if values.is_empty() {
+                tx.execute(
+                    format!("INSERT INTO {relation} DEFAULT VALUES").as_str(),
+                    &[],
+                )?;
+            } else {
+                let columns = values
+                    .iter()
+                    .map(|(column, _)| quote_ident(column))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders = (1..=values.len())
+                    .map(|index| format!("${index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let sql = format!("INSERT INTO {relation} ({columns}) VALUES ({placeholders})");
+                let params: Vec<SqlParam> = values
+                    .iter()
+                    .map(|(_, value)| SqlParam::new(value))
+                    .collect();
+                let refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                    params.iter().map(|param| param.as_sql()).collect();
+                tx.execute(sql.as_str(), &refs)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn apply_edits(
     client: &mut Client,
     config: &ConnectionConfig,
     target: &BrowseTarget,
     pk_column: &str,
-    edits: &[(SqlValue, String, SqlValue)],
+    edits: &[EditAction],
 ) -> EditOutcome {
     let outcome = catch_unwind(AssertUnwindSafe(|| -> EditOutcome {
         if edits.is_empty() {
@@ -374,15 +429,31 @@ fn apply_edits(
                 };
             }
         };
-        let mut committed = 0usize;
-        for (row_pk, column, new_value) in edits {
-            let sql = format!(
-                "UPDATE {relation} SET {} = $1 WHERE {pk_ident} = $2",
-                quote_ident(column)
-            );
-            let new_param = SqlParam::new(new_value);
-            let pk_param = SqlParam::new(row_pk);
-            if let Err(err) = tx.execute(sql.as_str(), &[new_param.as_sql(), pk_param.as_sql()]) {
+        let run = |tx: &mut postgres::Transaction<'_>| -> Result<usize, postgres::Error> {
+            let mut committed = 0usize;
+            for edit in edits {
+                if matches!(edit, EditAction::SetCell { .. }) {
+                    execute_edit(tx, &relation, &pk_ident, edit)?;
+                    committed += 1;
+                }
+            }
+            for edit in edits {
+                if matches!(edit, EditAction::DeleteRow { .. }) {
+                    execute_edit(tx, &relation, &pk_ident, edit)?;
+                    committed += 1;
+                }
+            }
+            for edit in edits {
+                if matches!(edit, EditAction::AddRow { .. }) {
+                    execute_edit(tx, &relation, &pk_ident, edit)?;
+                    committed += 1;
+                }
+            }
+            Ok(committed)
+        };
+        let committed = match run(&mut tx) {
+            Ok(committed) => committed,
+            Err(err) => {
                 let message = redact_error(&err, config);
                 let _ = tx.rollback();
                 return EditOutcome::Applied {
@@ -390,8 +461,7 @@ fn apply_edits(
                     failed: Some(message),
                 };
             }
-            committed += 1;
-        }
+        };
         match tx.commit() {
             Ok(()) => EditOutcome::Applied {
                 committed,

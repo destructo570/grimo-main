@@ -11,7 +11,8 @@ use rune_kit::{
 };
 
 use crate::model::{
-    BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState, SqlValue,
+    BrowsePage, BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState,
+    SqlValue,
 };
 use crate::{CompletionState, SchemaNode, State};
 
@@ -594,6 +595,21 @@ fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
         .min_h(0.0)
 }
 
+fn row_pk_at(page: &BrowsePage, pk_column: &str, row_idx: usize) -> Option<SqlValue> {
+    let pk_idx = page
+        .result
+        .columns
+        .iter()
+        .position(|column| column.name == pk_column)?;
+    page.result.rows.get(row_idx)?.get(pk_idx).cloned()
+}
+
+fn marked_for_delete(actions: &[EditAction], pk: &SqlValue) -> bool {
+    actions
+        .iter()
+        .any(|action| matches!(action, EditAction::DeleteRow { row_pk } if row_pk == pk))
+}
+
 fn browse_header(s: &State, heading: String, k: &rune_kit::Kit) -> El {
     let mut header = row()
         .key("browse-header")
@@ -608,7 +624,16 @@ fn browse_header(s: &State, heading: String, k: &rune_kit::Kit) -> El {
                 .color(k.c.text_muted),
         );
     }
-    header
+    header.child(
+        Button::new("Add row")
+            .variant(ButtonVariant::Neutral)
+            .disabled(
+                s.pk_column.is_empty() || !matches!(s.browse, BrowseState::Loaded(_, _, _)),
+            )
+            .on_press(|s: &mut State| crate::add_pending_row(s))
+            .build(k)
+            .key("add-row"),
+    )
 }
 
 fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
@@ -645,7 +670,10 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                 |s: &State| &s.browse_table,
                 |s: &mut State| &mut s.browse_table,
                 |s: &State| match &s.browse {
-                    BrowseState::Loaded(_, _, page) => page.result.rows.len(),
+                    BrowseState::Loaded(_, _, page) => {
+                        page.result.rows.len()
+                            + crate::pending_add_rows(s.edits.pending_actions()).len()
+                    }
                     _ => 0,
                 },
                 |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
@@ -654,11 +682,18 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             .column(
                 TableColumn::new("__row", "#")
                     .label("Row")
-                    .width(56.0)
+                    .width(64.0)
                     .row_header(true),
             );
             for column in &page.result.columns {
                 table = table.column(TableColumn::new(column.name.clone(), column.name.clone()));
+            }
+            if !s.pk_column.is_empty() {
+                table = table.column(
+                    TableColumn::new("__actions", "")
+                        .label("Row actions")
+                        .width(104.0),
+                );
             }
             let cell_k = k.clone();
             let grid = table
@@ -666,10 +701,44 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     let BrowseState::Loaded(_, offset, page) = &s.browse else {
                         return Cell::text("");
                     };
+                    let real_rows = page.result.rows.len();
+                    let adds = crate::pending_add_rows(s.edits.pending_actions());
+                    if row_idx >= real_rows + adds.len() {
+                        return Cell::text("");
+                    }
+                    let editable = !s.pk_column.is_empty();
+                    let is_pending_new = row_idx >= real_rows;
+                    if column_id == "__actions" {
+                        if !editable {
+                            return Cell::text("");
+                        }
+                        let pending_delete = (!is_pending_new)
+                            .then(|| row_pk_at(page, &s.pk_column, row_idx))
+                            .flatten()
+                            .is_some_and(|pk| marked_for_delete(s.edits.pending_actions(), &pk));
+                        let index = row_idx;
+                        let button = Button::new("Delete row")
+                            .variant(ButtonVariant::Danger)
+                            .pressed(pending_delete)
+                            .on_press(move |s: &mut State| crate::mark_row_delete(s, index))
+                            .build(&cell_k)
+                            .key(format!("row-delete-{row_idx}"));
+                        return Cell::el(button);
+                    }
                     if column_id == "__row" {
-                        return Cell::text(format!("{}", offset + row_idx as u64 + 1))
-                            .mono()
-                            .muted();
+                        if is_pending_new {
+                            return Cell::text("+").mono().color(cell_k.c.warning.fg);
+                        }
+                        let pending_delete = row_pk_at(page, &s.pk_column, row_idx)
+                            .is_some_and(|pk| marked_for_delete(s.edits.pending_actions(), &pk));
+                        let number = format!("{}", offset + row_idx as u64 + 1);
+                        return if pending_delete {
+                            Cell::text(format!("✕ {number}"))
+                                .mono()
+                                .color(cell_k.c.danger.fg)
+                        } else {
+                            Cell::text(number).mono().muted()
+                        };
                     }
                     let Some(column_idx) = page
                         .result
@@ -679,19 +748,6 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     else {
                         return Cell::text("");
                     };
-                    let Some(row) = page.result.rows.get(row_idx) else {
-                        return Cell::text("");
-                    };
-                    let editable = !s.pk_column.is_empty();
-                    let row_pk = editable
-                        .then(|| {
-                            page.result
-                                .columns
-                                .iter()
-                                .position(|column| column.name == s.pk_column)
-                                .and_then(|pk_idx| row.get(pk_idx))
-                        })
-                        .flatten();
                     if editable && s.editing_cell == Some((row_idx, column_idx)) {
                         let editor = TextInput::new(&s.cell_edit)
                             .label(format!("Edit {column_id}"))
@@ -705,18 +761,71 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                             .key("cell-editor");
                         return Cell::el(editor);
                     }
-                    let pending = match row_pk {
-                        Some(pk) if editable => {
-                            s.edits.actions().iter().rev().find_map(|action| match action {
-                                EditAction::SetCell {
-                                    row_pk,
-                                    column,
-                                    new_value,
-                                } if row_pk == pk && column == column_id => Some(new_value),
-                                _ => None,
-                            })
+                    if is_pending_new {
+                        let add_index = row_idx - real_rows;
+                        let Some(values) = adds.get(add_index) else {
+                            return Cell::text("");
+                        };
+                        let value = values
+                            .iter()
+                            .find(|(name, _)| name == column_id)
+                            .map(|(_, value)| value);
+                        let (display, is_null) = match value {
+                            None | Some(SqlValue::Null) => ("NULL".to_string(), true),
+                            Some(value) => (format_value(value), false),
+                        };
+                        if !editable {
+                            return Cell::text(display);
                         }
-                        _ => None,
+                        let color = if is_null {
+                            cell_k.c.text_muted
+                        } else {
+                            cell_k.c.warning.fg
+                        };
+                        let content = text(display.clone())
+                            .font(cell_k.ty.body)
+                            .color(color)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0);
+                        let target = el()
+                            .key(format!("cell-{row_idx}-{column_id}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .on_double_press(move |s: &mut State, tx: &mut Tx| {
+                                crate::begin_cell_edit(s, row_idx, column_idx);
+                                tx.focus_when_shown("cell-editor", false);
+                            })
+                            .child(content);
+                        return Cell::el(target).label(format!("{display} new row"));
+                    }
+                    let Some(row) = page.result.rows.get(row_idx) else {
+                        return Cell::text("");
+                    };
+                    let pending_delete = editable
+                        && row_pk_at(page, &s.pk_column, row_idx)
+                            .is_some_and(|pk| {
+                                marked_for_delete(s.edits.pending_actions(), &pk)
+                            });
+                    let row_pk = editable
+                        .then(|| {
+                            page.result
+                                .columns
+                                .iter()
+                                .position(|column| column.name == s.pk_column)
+                                .and_then(|pk_idx| row.get(pk_idx))
+                        })
+                        .flatten();
+                    let pending = match row_pk {
+                        Some(pk) => s.edits.actions().iter().rev().find_map(|action| match action {
+                            EditAction::SetCell {
+                                row_pk,
+                                column,
+                                new_value,
+                            } if row_pk == pk && column == column_id => Some(new_value),
+                            _ => None,
+                        }),
+                        None => None,
                     };
                     let (display, is_null) = match pending.or_else(|| row.get(column_idx)) {
                         None | Some(SqlValue::Null) => ("NULL".to_string(), true),
@@ -729,7 +838,9 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                             Cell::text(display)
                         };
                     }
-                    let color = if pending.is_some() {
+                    let color = if pending_delete {
+                        cell_k.c.danger.fg
+                    } else if pending.is_some() {
                         cell_k.c.warning.fg
                     } else if is_null {
                         cell_k.c.text_muted
@@ -752,7 +863,9 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                         })
                         .child(content);
                     let mut cell = Cell::el(target);
-                    if pending.is_some() {
+                    if pending_delete {
+                        cell = cell.label(format!("{display} marked for deletion"));
+                    } else if pending.is_some() {
                         cell = cell.label(format!("{display} pending"));
                     }
                     cell
@@ -794,12 +907,36 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
 
             let mut pane = shell(format!("{}.{}", target.schema, target.name));
             if s.edits.is_dirty() {
+                let (mut cells, mut new_rows, mut deletes) = (0usize, 0usize, 0usize);
+                for action in s.edits.pending_actions() {
+                    match action {
+                        EditAction::SetCell { .. } => cells += 1,
+                        EditAction::AddRow { .. } => new_rows += 1,
+                        EditAction::DeleteRow { .. } => deletes += 1,
+                    }
+                }
+                let mut parts = Vec::new();
+                if cells > 0 {
+                    parts.push(format!("{cells} {}", if cells == 1 { "cell" } else { "cells" }));
+                }
+                if new_rows > 0 {
+                    parts.push(format!(
+                        "{new_rows} new {}",
+                        if new_rows == 1 { "row" } else { "rows" }
+                    ));
+                }
+                if deletes > 0 {
+                    parts.push(format!(
+                        "{deletes} {}",
+                        if deletes == 1 { "delete" } else { "deletes" }
+                    ));
+                }
                 let edit_bar = row()
                     .key("edit-bar")
                     .gap(8.0)
                     .center_y()
                     .child(
-                        text(format!("{} pending", s.edits.actions().len()))
+                        text(parts.join(", "))
                             .key("pending-count")
                             .font(k.ty.small_medium)
                             .color(k.c.warning.fg),

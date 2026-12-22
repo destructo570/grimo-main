@@ -49,6 +49,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("connected-catalog", scene_connected_catalog),
     ("browsing", scene_browsing),
     ("editing", scene_editing),
+    ("row-actions", scene_row_actions),
     ("query-results", scene_query_results),
     ("tabs", scene_tabs),
     ("autocomplete", scene_autocomplete),
@@ -801,6 +802,56 @@ fn parse_cell_edit(text: &str, current: Option<&SqlValue>, type_name: &str) -> S
     SqlValue::Text(text.to_string())
 }
 
+pub fn pending_add_rows(actions: &[EditAction]) -> Vec<&[(String, SqlValue)]> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            EditAction::AddRow { values } => Some(values.as_slice()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn rebuild_edits(s: &mut State, actions: Vec<EditAction>) {
+    s.edits.rollback();
+    for action in actions {
+        s.edits.record(action);
+    }
+}
+
+fn update_pending_add_cell(s: &mut State, add_index: usize, column: &str, value: SqlValue) {
+    let mut actions = s.edits.pending_actions().to_vec();
+    let mut add_seen = 0usize;
+    for action in actions.iter_mut() {
+        if let EditAction::AddRow { values } = action {
+            if add_seen == add_index {
+                if let Some((_, slot)) = values.iter_mut().find(|(name, _)| name == column) {
+                    *slot = value;
+                }
+                break;
+            }
+            add_seen += 1;
+        }
+    }
+    rebuild_edits(s, actions);
+}
+
+fn remove_pending_add_row(s: &mut State, add_index: usize) {
+    let mut add_seen = 0usize;
+    let mut actions = Vec::new();
+    for action in s.edits.pending_actions().iter().cloned() {
+        if matches!(action, EditAction::AddRow { .. }) {
+            let skip = add_seen == add_index;
+            add_seen += 1;
+            if skip {
+                continue;
+            }
+        }
+        actions.push(action);
+    }
+    rebuild_edits(s, actions);
+}
+
 pub fn begin_cell_edit(s: &mut State, row: usize, col: usize) {
     if s.pk_column.is_empty() {
         return;
@@ -809,55 +860,72 @@ pub fn begin_cell_edit(s: &mut State, row: usize, col: usize) {
         let BrowseState::Loaded(_, _, page) = &s.browse else {
             return;
         };
-        let Some(pk_idx) = page
-            .result
-            .columns
-            .iter()
-            .position(|column| column.name == s.pk_column)
-        else {
-            return;
-        };
-        let Some(row_values) = page.result.rows.get(row) else {
-            return;
-        };
         let Some(column) = page.result.columns.get(col) else {
             return;
         };
-        let Some(row_pk) = row_values.get(pk_idx) else {
-            return;
-        };
-        let pending = s.edits.actions().iter().rev().find_map(|action| match action {
-            EditAction::SetCell {
-                row_pk: pk,
-                column: col_name,
-                new_value,
-            } if pk == row_pk && col_name == &column.name => Some(new_value),
-            _ => None,
-        });
-        let Some(value) = pending.or_else(|| row_values.get(col)) else {
-            return;
-        };
-        value_to_edit_text(value)
+        let real_rows = page.result.rows.len();
+        if row < real_rows {
+            let Some(pk_idx) = page
+                .result
+                .columns
+                .iter()
+                .position(|column| column.name == s.pk_column)
+            else {
+                return;
+            };
+            let Some(row_values) = page.result.rows.get(row) else {
+                return;
+            };
+            let Some(row_pk) = row_values.get(pk_idx) else {
+                return;
+            };
+            let pending = s.edits.actions().iter().rev().find_map(|action| match action {
+                EditAction::SetCell {
+                    row_pk: pk,
+                    column: col_name,
+                    new_value,
+                } if pk == row_pk && col_name == &column.name => Some(new_value),
+                _ => None,
+            });
+            let Some(value) = pending.or_else(|| row_values.get(col)) else {
+                return;
+            };
+            value_to_edit_text(value)
+        } else {
+            let add_index = row - real_rows;
+            let adds = pending_add_rows(s.edits.pending_actions());
+            let Some(values) = adds.get(add_index) else {
+                return;
+            };
+            let Some((_, value)) = values.iter().find(|(name, _)| name == &column.name) else {
+                return;
+            };
+            value_to_edit_text(value)
+        }
     };
     s.cell_edit = TextEdit::new(seed);
     s.editing_cell = Some((row, col));
+}
+
+enum CellEditTarget {
+    Cell {
+        row_pk: SqlValue,
+        column: String,
+        new_value: SqlValue,
+    },
+    AddRow {
+        add_index: usize,
+        column: String,
+        new_value: SqlValue,
+    },
 }
 
 pub fn confirm_cell_edit(s: &mut State) {
     let Some((row, col)) = s.editing_cell else {
         return;
     };
-    let (row_pk, column_name, new_value) = {
+    let target = {
         let BrowseState::Loaded(_, _, page) = &s.browse else {
-            cancel_cell_edit(s);
-            return;
-        };
-        let Some(pk_idx) = page
-            .result
-            .columns
-            .iter()
-            .position(|column| column.name == s.pk_column)
-        else {
             cancel_cell_edit(s);
             return;
         };
@@ -865,29 +933,69 @@ pub fn confirm_cell_edit(s: &mut State) {
             cancel_cell_edit(s);
             return;
         };
-        let Some(row_pk) = page
-            .result
-            .rows
-            .get(row)
-            .and_then(|values| values.get(pk_idx))
-            .cloned()
-        else {
-            cancel_cell_edit(s);
-            return;
-        };
-        let current = page
-            .result
-            .rows
-            .get(row)
-            .and_then(|values| values.get(col));
-        let new_value = parse_cell_edit(&s.cell_edit.text, current, &column.type_name);
-        (row_pk, column.name.clone(), new_value)
+        let real_rows = page.result.rows.len();
+        if row < real_rows {
+            let Some(pk_idx) = page
+                .result
+                .columns
+                .iter()
+                .position(|column| column.name == s.pk_column)
+            else {
+                cancel_cell_edit(s);
+                return;
+            };
+            let Some(row_pk) = page
+                .result
+                .rows
+                .get(row)
+                .and_then(|values| values.get(pk_idx))
+                .cloned()
+            else {
+                cancel_cell_edit(s);
+                return;
+            };
+            let current = page.result.rows.get(row).and_then(|values| values.get(col));
+            let new_value = parse_cell_edit(&s.cell_edit.text, current, &column.type_name);
+            CellEditTarget::Cell {
+                row_pk,
+                column: column.name.clone(),
+                new_value,
+            }
+        } else {
+            let add_index = row - real_rows;
+            let adds = pending_add_rows(s.edits.pending_actions());
+            let Some(values) = adds.get(add_index) else {
+                cancel_cell_edit(s);
+                return;
+            };
+            let Some((_, current)) = values.iter().find(|(name, _)| name == &column.name) else {
+                cancel_cell_edit(s);
+                return;
+            };
+            let new_value = parse_cell_edit(&s.cell_edit.text, Some(current), &column.type_name);
+            CellEditTarget::AddRow {
+                add_index,
+                column: column.name.clone(),
+                new_value,
+            }
+        }
     };
-    s.edits.record(EditAction::SetCell {
-        row_pk,
-        column: column_name,
-        new_value,
-    });
+    match target {
+        CellEditTarget::Cell {
+            row_pk,
+            column,
+            new_value,
+        } => s.edits.record(EditAction::SetCell {
+            row_pk,
+            column,
+            new_value,
+        }),
+        CellEditTarget::AddRow {
+            add_index,
+            column,
+            new_value,
+        } => update_pending_add_cell(s, add_index, &column, new_value),
+    }
     s.editing_cell = None;
     s.cell_edit = TextEdit::default();
 }
@@ -915,6 +1023,114 @@ pub fn cell_edit_key(s: &mut State, ev: &KeyEvent) -> bool {
     }
 }
 
+fn is_int_type(type_name: &str) -> bool {
+    matches!(
+        type_name,
+        "int2" | "int4" | "int8" | "smallint" | "integer" | "bigint"
+    )
+}
+
+fn default_edit_value(column: &ColumnEntry) -> SqlValue {
+    if column.primary_key {
+        return if is_int_type(&column.data_type) {
+            SqlValue::Int(0)
+        } else {
+            SqlValue::Text(String::new())
+        };
+    }
+    if column.nullable {
+        return SqlValue::Null;
+    }
+    match column.data_type.as_str() {
+        "bool" | "boolean" => SqlValue::Bool(false),
+        type_name if is_int_type(type_name) => SqlValue::Int(0),
+        _ => SqlValue::Text(String::new()),
+    }
+}
+
+pub fn add_pending_row(s: &mut State) {
+    if s.pk_column.is_empty() {
+        return;
+    }
+    let BrowseState::Loaded(target, _, _) = &s.browse else {
+        return;
+    };
+    let CatalogState::Loaded(catalog) = &s.catalog else {
+        return;
+    };
+    let Some(table) = catalog
+        .iter()
+        .find(|schema| schema.name == target.schema)
+        .and_then(|schema| schema.tables.iter().find(|table| table.name == target.name))
+    else {
+        return;
+    };
+    let values = table
+        .columns
+        .iter()
+        .map(|column| (column.name.clone(), default_edit_value(column)))
+        .collect();
+    s.edits.record(EditAction::AddRow { values });
+}
+
+pub fn mark_row_delete(s: &mut State, row_index: usize) {
+    if s.pk_column.is_empty() {
+        return;
+    }
+    let real_pk = {
+        let BrowseState::Loaded(_, _, page) = &s.browse else {
+            return;
+        };
+        let real_rows = page.result.rows.len();
+        if row_index >= real_rows {
+            let add_index = row_index - real_rows;
+            if add_index >= pending_add_rows(s.edits.pending_actions()).len() {
+                return;
+            }
+            remove_pending_add_row(s, add_index);
+            if s.editing_cell.is_some_and(|(row, _)| row == row_index) {
+                cancel_cell_edit(s);
+            }
+            return;
+        }
+        let Some(pk_idx) = page
+            .result
+            .columns
+            .iter()
+            .position(|column| column.name == s.pk_column)
+        else {
+            return;
+        };
+        let Some(pk) = page
+            .result
+            .rows
+            .get(row_index)
+            .and_then(|values| values.get(pk_idx))
+            .cloned()
+        else {
+            return;
+        };
+        pk
+    };
+    let already_marked = s.edits.pending_actions().iter().any(|action| {
+        matches!(action, EditAction::DeleteRow { row_pk } if *row_pk == real_pk)
+    });
+    if already_marked {
+        let actions = s
+            .edits
+            .pending_actions()
+            .iter()
+            .filter(|action| {
+                !matches!(action, EditAction::DeleteRow { row_pk } if *row_pk == real_pk)
+            })
+            .cloned()
+            .collect();
+        rebuild_edits(s, actions);
+    } else {
+        s.edits.record(EditAction::DeleteRow { row_pk: real_pk });
+    }
+}
+
 pub fn commit_edits(s: &mut State) {
     if !s.edits.is_dirty() || s.pk_column.is_empty() {
         return;
@@ -927,7 +1143,7 @@ pub fn commit_edits(s: &mut State) {
     };
     let target = target.clone();
     let pk_column = s.pk_column.clone();
-    let edits = s.edits.set_cells();
+    let edits = s.edits.pending_actions().to_vec();
     if edits.is_empty() {
         return;
     }
@@ -1268,6 +1484,24 @@ fn scene_editing(s: &mut State) {
         row_pk: SqlValue::Int(3),
         column: "name".into(),
         new_value: SqlValue::Text("linus-edited".into()),
+    });
+}
+
+fn scene_row_actions(s: &mut State) {
+    scene_browsing(s);
+    s.edits.record(EditAction::SetCell {
+        row_pk: SqlValue::Int(1),
+        column: "name".into(),
+        new_value: SqlValue::Text("ada-edited".into()),
+    });
+    s.edits.record(EditAction::AddRow {
+        values: vec![
+            ("id".into(), SqlValue::Int(0)),
+            ("name".into(), SqlValue::Text("new".into())),
+        ],
+    });
+    s.edits.record(EditAction::DeleteRow {
+        row_pk: SqlValue::Int(2),
     });
 }
 
@@ -2811,7 +3045,7 @@ mod tests {
         assert!(pending_view.contains("edited-two"), "{pending_view}");
         assert!(!pending_view.contains("item-0"), "{pending_view}");
         assert!(!pending_view.contains("item-2"), "{pending_view}");
-        assert!(pending_view.contains("2 pending"), "{pending_view}");
+        assert!(pending_view.contains("2 cells"), "{pending_view}");
         assert!(rt.find("commit-edits").is_some());
         assert!(rt.find("rollback-edits").is_some());
 
@@ -3047,8 +3281,353 @@ mod tests {
             .expect("cleanup edit view");
     }
 
+    fn ad_items_seed_sql() -> &'static str {
+        "DROP TABLE IF EXISTS grimo_ad_items;
+         CREATE TABLE grimo_ad_items (
+             id BIGINT PRIMARY KEY,
+             label TEXT NOT NULL
+         );
+         INSERT INTO grimo_ad_items (id, label) VALUES (1, 'orig');"
+    }
+
+    fn wait_edit_committed(rt: &mut Runtime<State>, rows: usize) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(message) = &rt.state.edit_error {
+                panic!("commit failed: {message}");
+            }
+            let refreshed = matches!(
+                &rt.state.browse,
+                BrowseState::Loaded(_, 0, page) if page.result.rows.len() == rows
+            );
+            if refreshed && rt.state.edits.is_clean() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for commit refresh, browse {:?}, edits {:?}",
+                rt.state.browse,
+                rt.state.edits.actions()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn live_add_row_commit_inserts_row_and_refreshes_grid() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(ad_items_seed_sql())
+            .expect("seed add-row items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_ad_items");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.pk_column, "id");
+        assert!(rt.find("add-row").is_some());
+
+        click_key(&mut rt, "add-row");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.edits.pending_actions(),
+            &[EditAction::AddRow {
+                values: vec![
+                    ("id".into(), SqlValue::Int(0)),
+                    ("label".into(), SqlValue::Text(String::new())),
+                ],
+            }]
+        );
+        assert!(rt.find("cell-1-id").is_some(), "pending row renders at bottom");
+        let pending_view = rt.accessibility_json().to_string();
+        assert!(pending_view.contains("1 new row"), "{pending_view}");
+
+        double_click_key(&mut rt, "cell-1-id");
+        assert_eq!(rt.state.editing_cell, Some((1, 0)));
+        assert_eq!(rt.state.cell_edit.text, "0");
+        replace_into(&mut rt, "cell-editor", "10");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editing_cell, None);
+
+        double_click_key(&mut rt, "cell-1-label");
+        assert_eq!(rt.state.editing_cell, Some((1, 1)));
+        replace_into(&mut rt, "cell-editor", "new");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.editing_cell, None);
+        assert_eq!(
+            rt.state.edits.pending_actions(),
+            &[EditAction::AddRow {
+                values: vec![
+                    ("id".into(), SqlValue::Int(10)),
+                    ("label".into(), SqlValue::Text("new".into())),
+                ],
+            }]
+        );
+        let edited_view = rt.accessibility_json().to_string();
+        assert!(edited_view.contains("1 new row"), "{edited_view}");
+        assert!(edited_view.contains("new"), "{edited_view}");
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        wait_edit_committed(&mut rt, 2);
+        assert!(rt.state.edits.is_clean());
+        assert!(rt.state.edit_error.is_none());
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_ad_items ORDER BY id", &[])
+            .expect("query committed add row");
+        let got: Vec<(i64, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(
+            got,
+            vec![(1, "orig".to_string()), (10, "new".to_string())]
+        );
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM grimo_ad_items", &[])
+            .expect("count rows after add")
+            .get(0);
+        assert_eq!(count, 2);
+        let refreshed = rt.accessibility_json().to_string();
+        assert!(refreshed.contains("orig"), "{refreshed}");
+        assert!(refreshed.contains("new"), "{refreshed}");
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_ad_items;")
+            .expect("cleanup add-row items");
+    }
+
+    #[test]
+    fn live_delete_row_commit_removes_row() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(&format!(
+                "{} INSERT INTO grimo_ad_items (id, label) VALUES (10, 'new');",
+                ad_items_seed_sql()
+            ))
+            .expect("seed delete items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_ad_items");
+        rt.frame(1.0 / 60.0);
+
+        click_key(&mut rt, "row-delete-0");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.edits.pending_actions(),
+            &[EditAction::DeleteRow {
+                row_pk: SqlValue::Int(1),
+            }]
+        );
+        let pending_view = rt.accessibility_json().to_string();
+        assert!(pending_view.contains("1 delete"), "{pending_view}");
+        assert!(pending_view.contains("marked for deletion"), "{pending_view}");
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        wait_edit_committed(&mut rt, 1);
+        assert!(rt.state.edits.is_clean());
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_ad_items ORDER BY id", &[])
+            .expect("query rows after delete");
+        let got: Vec<(i64, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(got, vec![(10, "new".to_string())]);
+        let refreshed = rt.accessibility_json().to_string();
+        assert!(refreshed.contains("new"), "{refreshed}");
+        assert!(!refreshed.contains("orig"), "{refreshed}");
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_ad_items;")
+            .expect("cleanup delete items");
+    }
+
+    #[test]
+    fn live_row_edits_commit_rolls_back_add_when_cell_edit_fails() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(ad_items_seed_sql())
+            .expect("seed atomic row edits");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_ad_items");
+        rt.frame(1.0 / 60.0);
+
+        click_key(&mut rt, "add-row");
+        rt.frame(1.0 / 60.0);
+        double_click_key(&mut rt, "cell-1-id");
+        replace_into(&mut rt, "cell-editor", "10");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        double_click_key(&mut rt, "cell-1-label");
+        replace_into(&mut rt, "cell-editor", "new");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        double_click_key(&mut rt, "cell-0-label");
+        replace_into(&mut rt, "cell-editor", "NULL");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edits.pending_actions().len(), 2);
+        assert!(rt.state.edits.pending_actions().iter().any(|action| matches!(
+            action,
+            EditAction::AddRow { .. }
+        )));
+        assert!(rt.state.edits.pending_actions().iter().any(|action| matches!(
+            action,
+            EditAction::SetCell {
+                row_pk: SqlValue::Int(1),
+                column,
+                new_value: SqlValue::Null,
+            } if column == "label"
+        )));
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while rt.state.edit_error.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for failed row-edit commit, browse {:?}, edits {:?}",
+                rt.state.browse,
+                rt.state.edits.actions()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        rt.frame(1.0 / 60.0);
+        let message = rt.state.edit_error.clone().expect("edit error");
+        assert!(
+            message.to_lowercase().contains("null"),
+            "unexpected failure message: {message}"
+        );
+        assert!(rt.state.edits.is_dirty());
+        assert_eq!(rt.state.edits.pending_actions().len(), 2);
+        assert!(rt.find("edit-error").is_some());
+        let error_view = rt.accessibility_json().to_string();
+        assert!(error_view.to_lowercase().contains("null"), "{error_view}");
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_ad_items ORDER BY id", &[])
+            .expect("query rows after failed atomic commit");
+        let got: Vec<(i64, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(got, vec![(1, "orig".to_string())]);
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM grimo_ad_items", &[])
+            .expect("count rows after failed atomic commit")
+            .get(0);
+        assert_eq!(count, 1, "failed transaction must not insert the new row");
+
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "rollback-edits");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+        assert!(rt.state.edit_error.is_none());
+        assert!(rt.find("edit-error").is_none());
+        let rows = client
+            .query("SELECT id, label FROM grimo_ad_items ORDER BY id", &[])
+            .expect("query rows after rollback");
+        let got: Vec<(i64, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(got, vec![(1, "orig".to_string())]);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_ad_items;")
+            .expect("cleanup atomic row edits");
+    }
+
+    #[test]
+    fn live_delete_row_toggle_off_keeps_row() {
+        let _guard = EDIT_DB_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        client
+            .batch_execute(&format!(
+                "{} INSERT INTO grimo_ad_items (id, label) VALUES (10, 'new');",
+                ad_items_seed_sql()
+            ))
+            .expect("seed delete toggle items");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_ad_items");
+        rt.frame(1.0 / 60.0);
+
+        click_key(&mut rt, "row-delete-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.pending_actions().iter().any(|action| matches!(
+            action,
+            EditAction::DeleteRow { row_pk: SqlValue::Int(1) }
+        )));
+        click_key(&mut rt, "row-delete-0");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+        assert!(!rt.state.edits.pending_actions().iter().any(|action| matches!(
+            action,
+            EditAction::DeleteRow { .. }
+        )));
+        assert!(rt.find("commit-edits").is_none());
+
+        click_key(&mut rt, "add-row");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.edits.pending_actions().len(), 1);
+        click_key(&mut rt, "row-delete-2");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.edits.is_clean());
+
+        double_click_key(&mut rt, "cell-1-label");
+        replace_into(&mut rt, "cell-editor", "kept");
+        press_key(&mut rt, Key::Enter);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.edits.pending_actions(),
+            &[EditAction::SetCell {
+                row_pk: SqlValue::Int(10),
+                column: "label".into(),
+                new_value: SqlValue::Text("kept".into()),
+            }]
+        );
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        click_key(&mut rt, "commit-edits");
+        wait_edit_committed(&mut rt, 2);
+        assert!(rt.state.edits.is_clean());
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_ad_items ORDER BY id", &[])
+            .expect("query rows after toggled-off delete");
+        let got: Vec<(i64, String)> = rows.iter().map(|row| (row.get(0), row.get(1))).collect();
+        assert_eq!(got, vec![(1, "orig".to_string()), (10, "kept".to_string())]);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_ad_items;")
+            .expect("cleanup delete toggle items");
+    }
+
     #[test]
     fn accessibility_audit_passes_in_every_scene() {
+        assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
         assert!(SCENES.iter().any(|(name, _)| *name == "tabs"));
         assert!(SCENES.iter().any(|(name, _)| *name == "autocomplete"));

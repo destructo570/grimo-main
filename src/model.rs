@@ -763,7 +763,9 @@ pub enum EditAction {
         column: String,
         new_value: SqlValue,
     },
-    AddRow,
+    AddRow {
+        values: Vec<(String, SqlValue)>,
+    },
     DeleteRow {
         row_pk: SqlValue,
     },
@@ -807,6 +809,14 @@ impl EditSet {
 
     pub fn actions(&self) -> &[EditAction] {
         &self.actions
+    }
+
+    pub fn pending_actions(&self) -> &[EditAction] {
+        &self.actions
+    }
+
+    pub fn row_count(&self) -> usize {
+        self.actions.len()
     }
 
     pub fn is_clean(&self) -> bool {
@@ -1274,11 +1284,21 @@ mod tests {
             column: "name".into(),
             new_value: SqlValue::Text("other".into()),
         });
-        edits.record(EditAction::AddRow);
+        edits.record(EditAction::AddRow {
+            values: vec![("name".into(), SqlValue::Text("new".into()))],
+        });
         edits.record(EditAction::DeleteRow {
             row_pk: SqlValue::Int(1),
         });
         assert_eq!(edits.actions().len(), 5);
+        assert_eq!(edits.pending_actions().len(), 5);
+        assert_eq!(edits.row_count(), 5);
+        assert_eq!(
+            edits.pending_actions()[3],
+            EditAction::AddRow {
+                values: vec![("name".into(), SqlValue::Text("new".into()))]
+            }
+        );
         assert!(!edits.is_clean());
 
         edits.rollback();
