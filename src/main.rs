@@ -2,8 +2,11 @@
 
 mod exec;
 mod model;
+mod store;
 mod view;
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -98,27 +101,59 @@ pub struct State {
     pub conn: ConnectionState,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
+    pub store_path: PathBuf,
     pub events_rx: Receiver<ConnEvent>,
     pub events_tx: Sender<ConnEvent>,
     pub waker: Option<rune::Waker>,
 }
 
+static NEXT_THROWAWAY_STORE: AtomicU64 = AtomicU64::new(0);
+
 impl Default for State {
     fn default() -> Self {
-        let (events_tx, events_rx) = mpsc::channel();
-        let conns = vec![seed_config()];
-        let selected = conns.first().map(|config| config.id);
-        Self {
-            conns,
-            selected,
-            conn: ConnectionState::Disconnected,
-            dialog: None,
-            next_conn_id: 2,
-            events_rx,
-            events_tx,
-            waker: None,
-        }
+        let sequence = NEXT_THROWAWAY_STORE.fetch_add(1, Ordering::Relaxed);
+        let store_path = std::env::temp_dir().join(format!(
+            "grimo-store-{}-{sequence}.json",
+            std::process::id()
+        ));
+        state_from(vec![seed_config()], store_path)
     }
+}
+
+fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
+    let (events_tx, events_rx) = mpsc::channel();
+    let selected = conns.first().map(|config| config.id);
+    let next_conn_id = conns
+        .iter()
+        .map(|config| config.id.0)
+        .max()
+        .map_or(2, |max| max + 1);
+    State {
+        conns,
+        selected,
+        conn: ConnectionState::Disconnected,
+        dialog: None,
+        next_conn_id,
+        store_path,
+        events_rx,
+        events_tx,
+        waker: None,
+    }
+}
+
+fn load_state_from(path: &Path) -> State {
+    let loaded = store::load_from(path);
+    let missing = loaded.is_none();
+    let conns = loaded.unwrap_or_else(|| vec![seed_config()]);
+    let state = state_from(conns, path.to_path_buf());
+    if missing {
+        let _ = store::save_to(path, &state.conns);
+    }
+    state
+}
+
+fn init_state() -> State {
+    load_state_from(&store::default_path())
 }
 
 fn seed_config() -> ConnectionConfig {
@@ -220,6 +255,7 @@ pub fn delete_selected(s: &mut State) {
     {
         s.dialog = None;
     }
+    let _ = store::save_to(&s.store_path, &s.conns);
 }
 
 pub fn toggle_dialog_ssl(s: &mut State) {
@@ -270,6 +306,8 @@ pub fn save_dialog(s: &mut State) {
     let Some(draft) = s.dialog.take() else { return };
     if persist_draft(s, &draft).is_none() {
         s.dialog = Some(draft);
+    } else {
+        let _ = store::save_to(&s.store_path, &s.conns);
     }
 }
 
@@ -277,6 +315,7 @@ pub fn connect_from_dialog(s: &mut State) {
     let Some(draft) = s.dialog.take() else { return };
     match persist_draft(s, &draft) {
         Some(id) => {
+            let _ = store::save_to(&s.store_path, &s.conns);
             s.selected = Some(id);
             request_connect_selected(s);
         }
@@ -320,7 +359,7 @@ fn main() {
         scenes: SCENES,
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Rune Boilerplate", (1100.0, 700.0), State::default, view::view)
+        ..AppSpec::new("Rune Boilerplate", (1100.0, 700.0), init_state, view::view)
     });
 }
 
@@ -740,6 +779,112 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn dialog_save_persists_connection() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "new-connection");
+        fill_new_connection(
+            &mut rt,
+            "Persisted",
+            "db.persist",
+            "5432",
+            "puser",
+            "p@ss word",
+            "persist_db",
+        );
+        click_key(&mut rt, "dialog-save");
+
+        let loaded = store::load_from(&rt.state.store_path).expect("store file written");
+        let saved = loaded
+            .iter()
+            .find(|config| config.name == "Persisted")
+            .expect("saved connection in store");
+        assert_eq!(saved.id, ConnId(2));
+        assert_eq!(saved.host, "db.persist");
+        assert_eq!(saved.auth, Auth::Password("p@ss word".into()));
+        assert_eq!(saved.database, "persist_db");
+    }
+
+    #[test]
+    fn delete_connection_persists_removal() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "new-connection");
+        fill_new_connection(
+            &mut rt,
+            "Gone soon",
+            "db.gone",
+            "5432",
+            "guser",
+            "gpass",
+            "gone_db",
+        );
+        click_key(&mut rt, "dialog-save");
+        click_key(&mut rt, "conn-2");
+        click_key(&mut rt, "delete-connection");
+
+        let loaded = store::load_from(&rt.state.store_path).expect("store file written");
+        assert!(loaded.iter().all(|config| config.name != "Gone soon"));
+        assert!(loaded.iter().any(|config| config.id == ConnId(1)));
+    }
+
+    #[test]
+    fn startup_loads_connections_and_next_id() {
+        let path = std::env::temp_dir().join(format!(
+            "grimo-main-test-{}-startup.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let conns = vec![
+            ConnectionConfig {
+                id: ConnId(3),
+                name: "First".into(),
+                host: "one.example".into(),
+                port: 5432,
+                user: "u1".into(),
+                auth: Auth::Password("pw one".into()),
+                database: "db1".into(),
+                ssl: SslMode::Disable,
+                tunnel: None,
+            },
+            ConnectionConfig {
+                id: ConnId(7),
+                name: "Second".into(),
+                host: "two.example".into(),
+                port: 6432,
+                user: "u2".into(),
+                auth: Auth::Password("pw two".into()),
+                database: "db2".into(),
+                ssl: SslMode::Require,
+                tunnel: None,
+            },
+        ];
+        store::save_to(&path, &conns).expect("write store file");
+
+        let state = load_state_from(&path);
+        assert_eq!(state.conns, conns);
+        assert_eq!(state.selected, Some(ConnId(3)));
+        assert_eq!(state.next_conn_id, 8);
+        assert_eq!(state.store_path, path);
+        assert_eq!(store::load_from(&path), Some(conns));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn missing_store_seeds_and_writes_file() {
+        let path = std::env::temp_dir().join(format!(
+            "grimo-main-test-{}-missing.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let state = load_state_from(&path);
+        assert_eq!(state.conns, vec![seed_config()]);
+        assert_eq!(state.selected, Some(ConnId(1)));
+        assert_eq!(state.next_conn_id, 2);
+        assert_eq!(store::load_from(&path), Some(vec![seed_config()]));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
