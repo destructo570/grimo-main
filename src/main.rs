@@ -99,6 +99,7 @@ pub struct State {
     pub conns: Vec<ConnectionConfig>,
     pub selected: Option<ConnId>,
     pub conn: ConnectionState,
+    pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
     pub store_path: PathBuf,
@@ -132,6 +133,7 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         conns,
         selected,
         conn: ConnectionState::Disconnected,
+        db: None,
         dialog: None,
         next_conn_id,
         store_path,
@@ -189,6 +191,12 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     let before = s.conn.clone();
     let effects = s.conn.step(event);
     apply_effects(s, effects);
+    if !matches!(
+        s.conn,
+        ConnectionState::Connecting | ConnectionState::Connected(_)
+    ) {
+        s.db = None;
+    }
     s.conn != before
 }
 
@@ -197,9 +205,18 @@ fn apply_effects(s: &mut State, effects: Effects) {
     for action in actions {
         match action {
             Action::Connect(config) => {
-                exec::spawn_connect(config, s.events_tx.clone(), s.waker.clone())
+                s.db = Some(exec::spawn_worker(
+                    config,
+                    s.events_tx.clone(),
+                    s.waker.clone(),
+                ));
             }
-            Action::Disconnect | Action::Execute(_) => {}
+            Action::Disconnect => {
+                if let Some(handle) = s.db.take() {
+                    handle.shutdown();
+                }
+            }
+            Action::Execute(_) => {}
         }
     }
 }
@@ -649,6 +666,47 @@ mod tests {
         };
         assert!(!message.is_empty(), "failure should carry a message");
         assert!(!message.contains("grimo-test"), "credentials leaked: {message}");
+    }
+
+    #[test]
+    fn disconnect_closes_worker_and_reconnects() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "conn-1");
+        click_key(&mut rt, "connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.conn, ConnectionState::Connected(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live connection failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Connected, still {:?}",
+                rt.state.conn
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.db.is_some(), "worker handle should exist while Connected");
+
+        click_key(&mut rt, "disconnect");
+        assert_eq!(rt.state.conn, ConnectionState::Disconnected);
+        assert!(rt.state.db.is_none(), "disconnect should clear the worker handle");
+
+        click_key(&mut rt, "connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.conn, ConnectionState::Connected(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("reconnect failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for second Connected, still {:?}",
+                rt.state.conn
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.state.db.is_some(), "reconnect should install a fresh worker handle");
     }
 
     fn fill_new_connection(
