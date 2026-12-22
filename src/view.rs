@@ -85,7 +85,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let section = SidebarSection::new("Saved connections")
         .key("saved-connections")
         .count(s.conns.len())
-        .rows(rows);
+        .rows(rows)
+        .build(k);
 
     let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
         let mut schema = col()
@@ -160,14 +161,64 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         None
     };
 
-    let mut sidebar_builder = Sidebar::new()
+    let mut saved_col = col()
+        .key("saved-queries")
+        .w_full()
+        .gap(4.0)
+        .child(text("Saved queries").font(k.ty.ui).color(k.c.text_muted));
+    if s.saved.is_empty() {
+        saved_col = saved_col.child(
+            text("No saved queries")
+                .key("saved-empty")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+    for query in &s.saved {
+        let id = query.id;
+        saved_col = saved_col.child(
+            row()
+                .key(format!("saved-query-row-{id}"))
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(
+                    SidebarRow::new(query.name.clone())
+                        .subtitle(query.sql.clone())
+                        .on_select(move |s: &mut State, _: &mut Tx| {
+                            crate::load_saved_query(s, id)
+                        })
+                        .build(k)
+                        .key(format!("saved-{id}"))
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(move |s: &mut State| crate::delete_saved_query(s, id))
+                        .build(k)
+                        .key(format!("saved-delete-{id}")),
+                ),
+        );
+    }
+    let mut sidebar_body = col()
+        .key("sidebar-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(section);
+    if let Some(schema_body) = schema_body {
+        sidebar_body = sidebar_body.child(schema_body);
+    }
+    sidebar_body = sidebar_body.child(saved_col);
+
+    let sidebar = Sidebar::new()
         .label("Saved connections")
         .header(SidebarHeader::new("Grimo").build(k))
-        .section(section);
-    if let Some(schema_body) = schema_body {
-        sidebar_builder = sidebar_builder.body(schema_body);
-    }
-    let sidebar = sidebar_builder.footer(footer).build(k);
+        .body(sidebar_body)
+        .footer(footer)
+        .build(k);
 
     let status = match &s.conn {
         ConnectionState::Disconnected => text("Not connected")
@@ -464,6 +515,143 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(k, &mut layer);
     }
 
+    if s.history_open {
+        let content = if s.history.is_empty() {
+            text("No queries yet")
+                .key("history-empty")
+                .font(k.ty.body)
+                .color(k.c.text_muted)
+        } else {
+            let cell_k = k.clone();
+            let table = Table::new(
+                |s: &State| &s.history_table,
+                |s: &mut State| &mut s.history_table,
+                |s: &State| s.history.len(),
+                |_s: &State, row_idx| Cow::Owned(format!("history-row-{row_idx}")),
+            )
+            .key("history-table")
+            .column(TableColumn::new("when", "When").label("When").width(190.0))
+            .column(
+                TableColumn::new("connection", "Connection")
+                    .label("Connection")
+                    .width(150.0),
+            )
+            .column(
+                TableColumn::new("duration", "Duration")
+                    .label("Duration")
+                    .width(90.0),
+            )
+            .column(TableColumn::new("sql", "SQL").label("SQL"))
+            .cell(move |s: &State, row_idx, column_id| {
+                let Some(entry) = s.history.get(row_idx) else {
+                    return Cell::text("");
+                };
+                match column_id {
+                    "when" => Cell::text(entry.executed_at.clone()).mono().muted(),
+                    "connection" => Cell::text(entry.connection.clone()),
+                    "duration" => Cell::text(format!("{:.1} ms", entry.duration_ms)).mono(),
+                    "sql" => {
+                        let sql = entry.sql.clone();
+                        let label = format!("Load query {}", entry.sql);
+                        let target = el()
+                            .key(format!("history-load-{row_idx}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .min_h(24.0)
+                            .on_press(move |s: &mut State, _: &mut Tx| {
+                                crate::load_history_entry(s, row_idx)
+                            })
+                            .child(
+                                text(sql)
+                                    .font(cell_k.ty.mono)
+                                    .color(cell_k.c.text_base)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            );
+                        Cell::el(target).label(label)
+                    }
+                    _ => Cell::text(""),
+                }
+            })
+            .on_open(|s: &mut State, id: &str, _: &mut Tx| {
+                if let Some(index) = id
+                    .strip_prefix("history-row-")
+                    .and_then(|index| index.parse::<usize>().ok())
+                {
+                    crate::load_history_entry(s, index);
+                }
+            })
+            .build(s, k)
+            .grow(1.0)
+            .min_h(0.0);
+            col()
+                .key("history-table-wrap")
+                .w(760.0)
+                .h(360.0)
+                .child(table)
+        };
+        let buttons = row()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::close_history_dialog(s))
+                    .build(k)
+                    .key("history-close"),
+            );
+        Dialog::new("history-dialog", "Query history")
+            .open(true)
+            .close_button(false)
+            .child(content)
+            .footer(buttons)
+            .on_close(|s: &mut State| crate::close_history_dialog(s))
+            .build(k, &mut layer);
+    }
+
+    if let Some(draft) = s.save_query_dialog.as_ref() {
+        let name_empty = draft.name.text.trim().is_empty();
+        let form = col().w_full().gap(12.0).child(
+            TextField::new("Name", &draft.name)
+                .placeholder("Active users")
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .save_query_dialog
+                        .as_mut()
+                        .expect("save query dialog open")
+                        .name
+                })
+                .build(k)
+                .key("saved-query-name"),
+        );
+        let buttons = row()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::cancel_save_query(s))
+                    .build(k)
+                    .key("save-query-cancel"),
+            )
+            .child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Submit)
+                    .disabled(name_empty)
+                    .on_press(|s: &mut State| crate::confirm_save_query(s))
+                    .build(k)
+                    .key("save-query-confirm"),
+            );
+        Dialog::new("save-query-dialog", "Save query")
+            .open(true)
+            .close_button(false)
+            .child(form)
+            .footer(buttons)
+            .on_close(|s: &mut State| crate::cancel_save_query(s))
+            .build(k, &mut layer);
+    }
+
     rune_kit::root(body, layer)
 }
 
@@ -568,6 +756,20 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 })
                 .build(k)
                 .key("close-tab"),
+        )
+        .child(
+            Button::new("History")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::open_history_dialog(s))
+                .build(k)
+                .key("open-history"),
+        )
+        .child(
+            Button::new("Save query")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::save_current_query(s))
+                .build(k)
+                .key("save-query"),
         );
     if !(matches!(tab.query, QueryState::Idle)
         && matches!(s.browse, BrowseState::Loaded(_, _, _)))

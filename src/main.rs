@@ -9,11 +9,12 @@ mod view;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 
 use export::ExportFormat;
+use store::{HistoryEntry, SavedQuery};
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
     CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
@@ -60,6 +61,8 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("on", scene_connected),
     ("dialog-new", scene_dialog_new),
     ("export-dialog", scene_export_dialog),
+    ("history", scene_history),
+    ("saved", scene_saved),
 ];
 
 pub struct ConnectionDraft {
@@ -162,6 +165,10 @@ pub enum CompletionState {
     },
 }
 
+pub struct SaveQueryDraft {
+    pub name: TextEdit,
+}
+
 pub struct QueryTab {
     pub id: u64,
     pub title: String,
@@ -203,8 +210,16 @@ pub struct State {
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub export_dialog: Option<ExportDialogState>,
+    pub history: Vec<HistoryEntry>,
+    pub saved: Vec<SavedQuery>,
+    pub history_table: rune_kit::TableState,
+    pub history_open: bool,
+    pub save_query_dialog: Option<SaveQueryDraft>,
     pub next_conn_id: u64,
+    pub next_saved_id: u64,
     pub store_path: PathBuf,
+    pub history_path: PathBuf,
+    pub saved_path: PathBuf,
     pub events_rx: Receiver<AppEvent>,
     pub events_tx: Sender<AppEvent>,
     pub waker: Option<rune::Waker>,
@@ -227,15 +242,30 @@ static NEXT_THROWAWAY_STORE: AtomicU64 = AtomicU64::new(0);
 impl Default for State {
     fn default() -> Self {
         let sequence = NEXT_THROWAWAY_STORE.fetch_add(1, Ordering::Relaxed);
-        let store_path = std::env::temp_dir().join(format!(
-            "grimo-store-{}-{sequence}.json",
-            std::process::id()
-        ));
-        state_from(vec![seed_config()], store_path)
+        let pid = std::process::id();
+        let store_path = std::env::temp_dir().join(format!("grimo-store-{pid}-{sequence}.json"));
+        let history_path =
+            std::env::temp_dir().join(format!("grimo-history-{pid}-{sequence}.json"));
+        let saved_path = std::env::temp_dir().join(format!("grimo-saved-{pid}-{sequence}.json"));
+        state_from(
+            vec![seed_config()],
+            store_path,
+            history_path,
+            saved_path,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 }
 
-fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
+fn state_from(
+    conns: Vec<ConnectionConfig>,
+    store_path: PathBuf,
+    history_path: PathBuf,
+    saved_path: PathBuf,
+    history: Vec<HistoryEntry>,
+    saved: Vec<SavedQuery>,
+) -> State {
     let (events_tx, events_rx) = mpsc::channel();
     let selected = conns.first().map(|config| config.id);
     let next_conn_id = conns
@@ -243,6 +273,11 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         .map(|config| config.id.0)
         .max()
         .map_or(2, |max| max + 1);
+    let next_saved_id = saved
+        .iter()
+        .map(|query| query.id)
+        .max()
+        .map_or(1, |max| max + 1);
     State {
         conns,
         selected,
@@ -262,8 +297,16 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         db: None,
         dialog: None,
         export_dialog: None,
+        history,
+        saved,
+        history_table: rune_kit::TableState::new().key("history-table"),
+        history_open: false,
+        save_query_dialog: None,
         next_conn_id,
+        next_saved_id,
         store_path,
+        history_path,
+        saved_path,
         events_rx,
         events_tx,
         waker: None,
@@ -274,7 +317,14 @@ fn load_state_from(path: &Path) -> State {
     let loaded = store::load_from(path);
     let missing = loaded.is_none();
     let conns = loaded.unwrap_or_else(|| vec![seed_config()]);
-    let state = state_from(conns, path.to_path_buf());
+    let state = state_from(
+        conns,
+        path.to_path_buf(),
+        path.with_extension("history.json"),
+        path.with_extension("saved.json"),
+        Vec::new(),
+        Vec::new(),
+    );
     if missing {
         let _ = store::save_to(path, &state.conns);
     }
@@ -282,7 +332,34 @@ fn load_state_from(path: &Path) -> State {
 }
 
 fn init_state() -> State {
-    load_state_from(&store::default_path())
+    let mut state = load_state_from(&store::default_path());
+    state.history_path = store::history_path();
+    state.saved_path = store::saved_queries_path();
+    state.history = store::load_history();
+    state.saved = store::load_saved_queries();
+    state.next_saved_id = state
+        .saved
+        .iter()
+        .map(|query| query.id)
+        .max()
+        .map_or(1, |max| max + 1);
+    state
+}
+
+fn persist_history(s: &State) {
+    let _ = if s.history_path == store::history_path() {
+        store::save_history(&s.history)
+    } else {
+        store::save_history_to(&s.history_path, &s.history)
+    };
+}
+
+fn persist_saved(s: &State) {
+    let _ = if s.saved_path == store::saved_queries_path() {
+        store::save_saved_queries(&s.saved)
+    } else {
+        store::save_saved_queries_to(&s.saved_path, &s.saved)
+    };
 }
 
 fn seed_config() -> ConnectionConfig {
@@ -370,6 +447,15 @@ fn step_query(s: &mut State, tab: u64, event: QueryEvent) -> bool {
         return false;
     };
     let before = s.tabs[index].query.clone();
+    let duration_ms = match &event {
+        QueryEvent::Finished(result) => Some(result.execution_ms),
+        QueryEvent::Failed(_) => Some(0.0),
+        _ => None,
+    };
+    let running_sql = match &before {
+        QueryState::Running(sql) => Some(sql.clone()),
+        _ => None,
+    };
     let effects = s.tabs[index].query.step(event);
     let changed = s.tabs[index].query != before;
     if changed {
@@ -380,8 +466,74 @@ fn step_query(s: &mut State, tab: u64, event: QueryEvent) -> bool {
             s.tabs[index].results_table = new_results_table(tab);
         }
         apply_effects(s, effects, Some(tab));
+        if let (Some(duration_ms), Some(sql)) = (duration_ms, running_sql) {
+            record_history(s, sql, duration_ms);
+        }
     }
     changed
+}
+
+fn now_rfc3339_utc() -> String {
+    format_rfc3339_utc(SystemTime::now())
+}
+
+fn format_rfc3339_utc(time: SystemTime) -> String {
+    let secs = match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs() as i64,
+        Err(before) => {
+            let elapsed = before.duration();
+            let whole = elapsed.as_secs() as i64;
+            if elapsed.subsec_nanos() == 0 {
+                -whole
+            } else {
+                -whole - 1
+            }
+        }
+    };
+    let days = secs.div_euclid(86_400);
+    let day_secs = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let hour = day_secs / 3_600;
+    let minute = (day_secs % 3_600) / 60;
+    let second = day_secs % 60;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    (year + i64::from(month <= 2), month, day)
+}
+
+fn record_history(s: &mut State, sql: String, duration_ms: f64) {
+    let connection = match &s.conn {
+        ConnectionState::Connected(info) => info.config.name.clone(),
+        _ => s
+            .selected
+            .and_then(|id| s.conns.iter().find(|config| config.id == id))
+            .map(|config| config.name.clone())
+            .unwrap_or_default(),
+    };
+    s.history
+        .retain(|entry| !(entry.sql == sql && entry.connection == connection));
+    s.history.insert(
+        0,
+        HistoryEntry {
+            sql,
+            connection,
+            executed_at: now_rfc3339_utc(),
+            duration_ms,
+        },
+    );
+    s.history.truncate(store::HISTORY_LIMIT);
+    persist_history(s);
 }
 
 fn clear_query_tabs(s: &mut State) -> bool {
@@ -1326,6 +1478,80 @@ pub fn close_export_dialog(s: &mut State) {
     s.export_dialog = None;
 }
 
+fn set_active_editor(s: &mut State, sql: String) {
+    if let Some(tab) = s.current_tab_mut() {
+        tab.edit = TextEdit::new(sql);
+        tab.completion = CompletionState::Hidden;
+    }
+}
+
+pub fn save_current_query(s: &mut State) {
+    if s.current_tab().is_none() {
+        return;
+    }
+    s.save_query_dialog = Some(SaveQueryDraft {
+        name: TextEdit::default(),
+    });
+}
+
+pub fn cancel_save_query(s: &mut State) {
+    s.save_query_dialog = None;
+}
+
+pub fn confirm_save_query(s: &mut State) {
+    let Some(draft) = s.save_query_dialog.as_ref() else {
+        return;
+    };
+    let name = draft.name.text.trim().to_string();
+    if name.is_empty() {
+        return;
+    }
+    let Some(tab) = s.current_tab() else { return };
+    let sql = tab.edit.text.clone();
+    let connection = match &s.conn {
+        ConnectionState::Connected(info) => Some(info.config.name.clone()),
+        _ => None,
+    };
+    let id = s.next_saved_id;
+    s.next_saved_id += 1;
+    s.save_query_dialog = None;
+    s.saved.push(SavedQuery {
+        id,
+        name,
+        sql,
+        connection,
+    });
+    persist_saved(s);
+}
+
+pub fn load_saved_query(s: &mut State, id: u64) {
+    let Some(query) = s.saved.iter().find(|query| query.id == id).cloned() else {
+        return;
+    };
+    set_active_editor(s, query.sql);
+}
+
+pub fn delete_saved_query(s: &mut State, id: u64) {
+    s.saved.retain(|query| query.id != id);
+    persist_saved(s);
+}
+
+pub fn open_history_dialog(s: &mut State) {
+    s.history_open = true;
+}
+
+pub fn close_history_dialog(s: &mut State) {
+    s.history_open = false;
+}
+
+pub fn load_history_entry(s: &mut State, index: usize) {
+    let Some(entry) = s.history.get(index).cloned() else {
+        return;
+    };
+    set_active_editor(s, entry.sql);
+    s.history_open = false;
+}
+
 fn default_export_path(extension: &str) -> String {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -1759,6 +1985,52 @@ fn scene_dialog_new(s: &mut State) {
 fn scene_export_dialog(s: &mut State) {
     scene_browsing(s);
     crate::open_export_dialog(s, ExportSource::Browse);
+}
+
+fn scene_history(s: &mut State) {
+    scene_connected(s);
+    s.history = vec![
+        HistoryEntry {
+            sql: "SELECT id, name FROM users ORDER BY id".into(),
+            connection: "Local test".into(),
+            executed_at: "2026-12-23T09:15:42Z".into(),
+            duration_ms: 2.4,
+        },
+        HistoryEntry {
+            sql: "SELECT count(*) AS users FROM users".into(),
+            connection: "Local test".into(),
+            executed_at: "2026-12-23T09:14:08Z".into(),
+            duration_ms: 1.1,
+        },
+        HistoryEntry {
+            sql: "SELECT * FROM public.us".into(),
+            connection: "Local test".into(),
+            executed_at: "2026-12-23T09:12:55Z".into(),
+            duration_ms: 0.0,
+        },
+    ];
+    crate::open_history_dialog(s);
+}
+
+fn scene_saved(s: &mut State) {
+    scene_connected_catalog(s);
+    let tab = s.current_tab_mut().expect("state starts with one tab");
+    tab.edit = TextEdit::new("SELECT id, name FROM users ORDER BY id");
+    s.saved = vec![
+        SavedQuery {
+            id: 1,
+            name: "Active users".into(),
+            sql: "SELECT id, name FROM users WHERE active ORDER BY id".into(),
+            connection: Some("Local test".into()),
+        },
+        SavedQuery {
+            id: 2,
+            name: "User count".into(),
+            sql: "SELECT count(*) AS users FROM users".into(),
+            connection: Some("Local test".into()),
+        },
+    ];
+    s.next_saved_id = 3;
 }
 
 fn main() {
@@ -4036,6 +4308,120 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn test_temp_file(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "grimo-main-test-{}-{name}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn rfc3339_utc_formats_known_timestamps() {
+        assert_eq!(format_rfc3339_utc(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            format_rfc3339_utc(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
+            "2023-11-14T22:13:20Z"
+        );
+        assert_eq!(
+            format_rfc3339_utc(UNIX_EPOCH - Duration::from_secs(1)),
+            "1969-12-31T23:59:59Z"
+        );
+    }
+
+    #[test]
+    fn history_dialog_click_loads_sql_into_editor() {
+        let mut state = State::default();
+        state.history = vec![HistoryEntry {
+            sql: "SELECT 42 AS answer".into(),
+            connection: "Local test".into(),
+            executed_at: "2026-12-23T09:15:42Z".into(),
+            duration_ms: 1.5,
+        }];
+        open_history_dialog(&mut state);
+        let mut rt = test_runtime(state);
+        click_key(&mut rt, "history-load-0");
+        let tab = rt.state.current_tab().expect("active tab");
+        assert_eq!(tab.edit.text, "SELECT 42 AS answer");
+        assert!(!rt.state.history_open);
+    }
+
+    #[test]
+    fn live_history_records_dedups_and_persists() {
+        let history_path = test_temp_file("history");
+        let mut state = State::default();
+        state.history_path = history_path.clone();
+        state.history.clear();
+        let mut rt = test_runtime(state);
+        connect_live(&mut rt);
+
+        let first = "SELECT 1 AS one";
+        let second = "SELECT 2 AS two";
+        for sql in [first, second, first] {
+            replace_into(&mut rt, "query-editor", sql);
+            click_key(&mut rt, "run-query");
+            let settled = wait_query_settled(&mut rt);
+            assert!(
+                matches!(settled, QueryState::Results(_)),
+                "query failed: {settled:?}"
+            );
+        }
+
+        assert_eq!(rt.state.history.len(), 2);
+        assert_eq!(rt.state.history[0].sql, first);
+        assert_eq!(rt.state.history[1].sql, second);
+        for entry in &rt.state.history {
+            assert_eq!(entry.connection, "Local test");
+            assert!(entry.duration_ms > 0.0, "duration {}", entry.duration_ms);
+            assert!(entry.executed_at.ends_with('Z'));
+            assert!(entry.executed_at.contains('T'));
+        }
+        let persisted = store::load_history_from(&history_path).expect("history persisted");
+        assert_eq!(persisted, rt.state.history);
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_file(&history_path);
+    }
+
+    #[test]
+    fn saved_queries_round_trip_and_delete() {
+        let saved_path = test_temp_file("saved");
+        let mut state = State::default();
+        state.saved_path = saved_path.clone();
+        state.saved.clear();
+        state.next_saved_id = 1;
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+
+        let sql = "SELECT 42 AS answer";
+        replace_into(&mut rt, "query-editor", sql);
+        click_key(&mut rt, "save-query");
+        assert!(rt.state.save_query_dialog.is_some());
+        type_into(&mut rt, "saved-query-name", "Answer");
+        click_key(&mut rt, "save-query-confirm");
+        assert_eq!(rt.state.saved.len(), 1);
+        let saved = rt.state.saved[0].clone();
+        assert_eq!(saved.name, "Answer");
+        assert_eq!(saved.sql, sql);
+        assert_eq!(saved.connection.as_deref(), Some("Local test"));
+        assert!(rt.state.save_query_dialog.is_none());
+        let persisted = store::load_saved_queries_from(&saved_path).expect("saved persisted");
+        assert_eq!(persisted, rt.state.saved);
+
+        replace_into(&mut rt, "query-editor", "SELECT 0");
+        click_key(&mut rt, &format!("saved-{}", saved.id));
+        let tab = rt.state.current_tab().expect("active tab");
+        assert_eq!(tab.edit.text, sql);
+
+        click_key(&mut rt, &format!("saved-delete-{}", saved.id));
+        assert!(rt.state.saved.is_empty());
+        let persisted = store::load_saved_queries_from(&saved_path).expect("saved file after delete");
+        assert!(persisted.is_empty());
+        let _ = std::fs::remove_file(&saved_path);
+    }
+
     #[test]
     fn accessibility_audit_passes_in_every_scene() {
         assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));
@@ -4043,6 +4429,8 @@ mod tests {
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
         assert!(SCENES.iter().any(|(name, _)| *name == "tabs"));
         assert!(SCENES.iter().any(|(name, _)| *name == "autocomplete"));
+        assert!(SCENES.iter().any(|(name, _)| *name == "history"));
+        assert!(SCENES.iter().any(|(name, _)| *name == "saved"));
         for (name, apply) in SCENES {
             let mut state = State::default();
             apply(&mut state);
