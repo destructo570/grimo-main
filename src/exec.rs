@@ -2,12 +2,16 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Read};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use postgres::config::SslMode as PgSslMode;
 use postgres::{Client, NoTls};
@@ -23,7 +27,8 @@ use crate::AppEvent;
 use crate::model::{
     Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
     ConnectionConfig, ConnectionInfo, EditAction, EditOutcome, QueryEvent, QueryResult,
-    SchemaEntry, SslMode, SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
+    SchemaEntry, SslMode, SqlValue, TableEntry, TableKind, Tunnel, columns_from_statement,
+    rows_from_pg,
 };
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
@@ -129,7 +134,8 @@ pub fn spawn_worker(
     let spawned = thread::Builder::new()
         .name("grimo-db-worker".into())
         .spawn(move || match connect_worker_client(&thread_config) {
-            Ok((mut client, info)) => {
+            Ok((mut client, info, tunnel)) => {
+                let _tunnel = tunnel;
                 send_event(
                     &thread_events,
                     AppEvent::Conn(ConnEvent::Connected(info)),
@@ -797,38 +803,50 @@ fn make_tls_with_bundle(
 fn pg_config(
     config: &ConnectionConfig,
     ssl_mode: PgSslMode,
+    sni_host: Option<&str>,
 ) -> Result<postgres::Config, String> {
-    let url = config.url();
+    let mut named = config.clone();
+    if let Some(host) = sni_host {
+        named.host = host.to_string();
+    }
+    let url = named.url();
     let base = url
         .split_once("?sslmode=")
         .map(|(base, _)| base)
         .unwrap_or(url.as_str());
     let mut pg = base
         .parse::<postgres::Config>()
-        .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        .map_err(|err| redact_credentials(&err.to_string(), &named))?;
     pg.ssl_mode(ssl_mode);
+    if sni_host.is_some() {
+        pg.hostaddr(Ipv4Addr::LOCALHOST.into());
+    }
     Ok(pg)
 }
 
-fn connect_with_plan(config: &ConnectionConfig, plan: TlsPlan) -> Result<Client, String> {
+fn connect_with_plan(
+    config: &ConnectionConfig,
+    plan: TlsPlan,
+    sni_host: Option<&str>,
+) -> Result<Client, String> {
     match plan {
         TlsPlan::Disable => {
-            let pg = pg_config(config, PgSslMode::Disable)?;
+            let pg = pg_config(config, PgSslMode::Disable, sni_host)?;
             pg.connect(NoTls).map_err(|err| redact_error(&err, config))
         }
         TlsPlan::Require(connector) | TlsPlan::VerifyFull(connector) => {
-            let pg = pg_config(config, PgSslMode::Require)?;
+            let pg = pg_config(config, PgSslMode::Require, sni_host)?;
             pg.connect(connector).map_err(|err| redact_error(&err, config))
         }
         TlsPlan::Prefer(connector) => {
-            let pg = pg_config(config, PgSslMode::Require)?;
+            let pg = pg_config(config, PgSslMode::Require, sni_host)?;
             match pg.connect(connector) {
                 Ok(client) => Ok(client),
                 Err(tls_err) if tls_err.as_db_error().is_some() => {
                     Err(redact_error(&tls_err, config))
                 }
                 Err(_) => {
-                    let plain = pg_config(config, PgSslMode::Disable)?;
+                    let plain = pg_config(config, PgSslMode::Disable, sni_host)?;
                     plain
                         .connect(NoTls)
                         .map_err(|err| redact_error(&err, config))
@@ -840,7 +858,7 @@ fn connect_with_plan(config: &ConnectionConfig, plan: TlsPlan) -> Result<Client,
 
 pub(crate) fn connect_worker_client(
     config: &ConnectionConfig,
-) -> Result<(Client, ConnectionInfo), ConnEvent> {
+) -> Result<(Client, ConnectionInfo, Option<TunnelHandle>), ConnEvent> {
     connect_worker_client_planned(config, make_tls(config))
 }
 
@@ -848,34 +866,192 @@ pub(crate) fn connect_worker_client(
 pub(crate) fn connect_worker_client_with_bundle(
     config: &ConnectionConfig,
     ca_bundle: Option<&str>,
-) -> Result<(Client, ConnectionInfo), ConnEvent> {
+) -> Result<(Client, ConnectionInfo, Option<TunnelHandle>), ConnEvent> {
     connect_worker_client_planned(config, make_tls_with_bundle(config, ca_bundle))
 }
 
 fn connect_worker_client_planned(
     config: &ConnectionConfig,
     plan: Result<TlsPlan, String>,
-) -> Result<(Client, ConnectionInfo), ConnEvent> {
+) -> Result<(Client, ConnectionInfo, Option<TunnelHandle>), ConnEvent> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let plan = plan.map_err(|err| redact_credentials(&err, config))?;
-        let mut client = connect_with_plan(config, plan)?;
+        let (effective, sni_host, tunnel) = match &config.tunnel {
+            Some(tunnel) => {
+                let handle = spawn_tunnel(tunnel, config)
+                    .map_err(|err| redact_credentials(&err, config))?;
+                let local_port = handle.local_port;
+                let mut effective = config.clone();
+                effective.host = "127.0.0.1".into();
+                effective.port = local_port;
+                (effective, Some(config.host.clone()), Some(handle))
+            }
+            None => (config.clone(), None, None),
+        };
+        let mut client = connect_with_plan(&effective, plan, sni_host.as_deref())?;
         let row = client
             .query_one("SELECT version()", &[])
             .map_err(|err| redact_credentials(&err.to_string(), config))?;
         let server_version: String = row.get(0);
-        Ok::<(Client, String), String>((client, server_version))
+        Ok::<(Client, String, Option<TunnelHandle>), String>((client, server_version, tunnel))
     }));
     match outcome {
-        Ok(Ok((client, server_version))) => Ok((
+        Ok(Ok((client, server_version, tunnel))) => Ok((
             client,
             ConnectionInfo {
                 config: config.clone(),
                 server_version,
             },
+            tunnel,
         )),
         Ok(Err(message)) => Err(ConnEvent::Failed(message)),
         Err(_) => Err(ConnEvent::Failed("connection worker panicked".into())),
     }
+}
+
+pub struct TunnelHandle {
+    child: Child,
+    local_port: u16,
+    #[allow(dead_code)]
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_reader: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for TunnelHandle {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(reader) = self.stderr_reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+/// Picks a port by binding 127.0.0.1:0 and dropping the listener. There is a small
+/// race before ssh binds the same port; ssh's ExitOnForwardFailure turns a stolen
+/// port into an exit that spawn_tunnel reports.
+fn pick_local_port() -> Result<u16, String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|err| format!("could not pick local tunnel port: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("could not read local tunnel port: {err}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn expand_home(path: &str) -> PathBuf {
+    if path == "~" {
+        return std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(path));
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn ssh_stderr(stderr: &Arc<Mutex<Vec<u8>>>) -> String {
+    let guard = match stderr.lock() {
+        Ok(guard) => guard,
+        Err(_) => return String::new(),
+    };
+    let text = String::from_utf8_lossy(&guard);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else {
+        format!(": {trimmed}")
+    }
+}
+
+fn spawn_tunnel(tunnel: &Tunnel, config: &ConnectionConfig) -> Result<TunnelHandle, String> {
+    let Tunnel::Ssh {
+        host,
+        port,
+        user,
+        key_path,
+    } = tunnel;
+    let local_port = pick_local_port()?;
+    let identity = expand_home(key_path);
+    let mut child = Command::new("ssh")
+        .arg("-N")
+        .arg("-L")
+        .arg(format!(
+            "127.0.0.1:{local_port}:{}:{}",
+            config.host, config.port
+        ))
+        .arg("-p")
+        .arg(port.to_string())
+        .arg("-i")
+        .arg(&identity)
+        .arg("-o")
+        .arg("ExitOnForwardFailure=yes")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new")
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("IdentitiesOnly=yes")
+        .arg(format!("{user}@{host}"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not start ssh tunnel to {host}: {err}"))?;
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let mut pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "ssh stderr pipe unavailable".to_string())?;
+    let reader_buf = Arc::clone(&stderr);
+    let reader = thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = reader_buf.lock() {
+                        guard.extend_from_slice(&chunk[..n]);
+                    }
+                }
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = reader.join();
+            let detail = ssh_stderr(&stderr);
+            return Err(format!(
+                "ssh tunnel to {host} exited before the local port opened ({status}){detail}"
+            ));
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(50)).is_ok() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            let detail = ssh_stderr(&stderr);
+            return Err(format!(
+                "ssh tunnel to {host} did not open local port {local_port} within 10s{detail}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Ok(TunnelHandle {
+        child,
+        local_port,
+        stderr,
+        stderr_reader: Some(reader),
+    })
 }
 
 fn redact_error(err: &postgres::Error, config: &ConnectionConfig) -> String {

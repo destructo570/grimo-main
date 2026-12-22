@@ -21,7 +21,7 @@ use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
     CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
     ConnectionState, EditAction, EditOutcome, EditSet, Effects, QueryEvent, QueryResult,
-    QueryState, ResultColumn, SchemaEntry, SqlValue, SslMode, TableEntry, TableKind,
+    QueryState, ResultColumn, SchemaEntry, SqlValue, SslMode, TableEntry, TableKind, Tunnel,
 };
 
 pub enum AppEvent {
@@ -63,12 +63,51 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
     ("dialog-new", scene_dialog_new),
+    ("dialog-tunnel", scene_dialog_tunnel),
     ("export-dialog", scene_export_dialog),
     ("history", scene_history),
     ("saved", scene_saved),
     ("import", scene_import),
     ("grouped", scene_grouped),
 ];
+
+pub struct TunnelDraft {
+    pub host: TextEdit,
+    pub port: TextEdit,
+    pub user: TextEdit,
+    pub key_path: TextEdit,
+}
+
+impl TunnelDraft {
+    pub fn new() -> Self {
+        Self {
+            host: TextEdit::default(),
+            port: TextEdit::new("22"),
+            user: TextEdit::default(),
+            key_path: TextEdit::default(),
+        }
+    }
+
+    pub fn from_ssh(host: &str, port: u16, user: &str, key_path: &str) -> Self {
+        Self {
+            host: TextEdit::new(host.to_string()),
+            port: TextEdit::new(port.to_string()),
+            user: TextEdit::new(user.to_string()),
+            key_path: TextEdit::new(key_path.to_string()),
+        }
+    }
+
+    pub fn port_value(&self) -> Option<u16> {
+        self.port.text.trim().parse().ok()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.host.text.trim().is_empty()
+            && !self.user.text.trim().is_empty()
+            && !self.key_path.text.trim().is_empty()
+            && self.port_value().is_some()
+    }
+}
 
 pub struct ConnectionDraft {
     pub editing: Option<ConnId>,
@@ -81,6 +120,7 @@ pub struct ConnectionDraft {
     pub group: TextEdit,
     pub ssl: SslMode,
     pub ssl_open: bool,
+    pub tunnel: Option<TunnelDraft>,
 }
 
 impl ConnectionDraft {
@@ -96,11 +136,21 @@ impl ConnectionDraft {
             group: TextEdit::default(),
             ssl: SslMode::Prefer,
             ssl_open: false,
+            tunnel: None,
         }
     }
 
     pub fn from_config(config: &ConnectionConfig) -> Self {
         let Auth::Password(password) = &config.auth;
+        let tunnel = match &config.tunnel {
+            Some(Tunnel::Ssh {
+                host,
+                port,
+                user,
+                key_path,
+            }) => Some(TunnelDraft::from_ssh(host, *port, user, key_path)),
+            None => None,
+        };
         Self {
             editing: Some(config.id),
             name: TextEdit::new(config.name.clone()),
@@ -112,6 +162,7 @@ impl ConnectionDraft {
             group: TextEdit::new(config.group.clone().unwrap_or_default()),
             ssl: config.ssl,
             ssl_open: false,
+            tunnel,
         }
     }
 
@@ -124,10 +175,25 @@ impl ConnectionDraft {
             && !self.host.text.trim().is_empty()
             && !self.database.text.trim().is_empty()
             && self.port_value().is_some()
+            && self
+                .tunnel
+                .as_ref()
+                .is_none_or(TunnelDraft::is_valid)
     }
 
     fn to_config(&self, id: ConnId, port: u16) -> ConnectionConfig {
         let group = self.group.text.trim();
+        let tunnel = match &self.tunnel {
+            Some(draft) => draft.port_value().map(|tunnel_port| {
+                Tunnel::Ssh {
+                    host: draft.host.text.trim().to_string(),
+                    port: tunnel_port,
+                    user: draft.user.text.trim().to_string(),
+                    key_path: draft.key_path.text.trim().to_string(),
+                }
+            }),
+            None => None,
+        };
         ConnectionConfig {
             id,
             name: self.name.text.clone(),
@@ -137,7 +203,7 @@ impl ConnectionDraft {
             auth: Auth::Password(self.password.text.clone()),
             database: self.database.text.clone(),
             ssl: self.ssl,
-            tunnel: None,
+            tunnel,
             group: if group.is_empty() {
                 None
             } else {
@@ -2071,6 +2137,16 @@ pub fn delete_selected(s: &mut State) {
     let _ = store::save_to(&s.store_path, &s.conns);
 }
 
+pub fn toggle_dialog_tunnel(s: &mut State) {
+    if let Some(draft) = s.dialog.as_mut() {
+        draft.tunnel = if draft.tunnel.is_some() {
+            None
+        } else {
+            Some(TunnelDraft::new())
+        };
+    }
+}
+
 pub fn toggle_dialog_ssl(s: &mut State) {
     if let Some(draft) = s.dialog.as_mut() {
         draft.ssl_open = !draft.ssl_open;
@@ -2345,6 +2421,25 @@ fn scene_dialog_new(s: &mut State) {
     s.dialog = Some(ConnectionDraft::new());
 }
 
+fn scene_dialog_tunnel(s: &mut State) {
+    s.selected = Some(ConnId(1));
+    s.conn = ConnectionState::Disconnected;
+    let mut draft = ConnectionDraft::new();
+    draft.name = TextEdit::new("Tunnelled staging");
+    draft.host = TextEdit::new("db.staging");
+    draft.port = TextEdit::new("5432");
+    draft.user = TextEdit::new("staging");
+    draft.password = TextEdit::new("secret");
+    draft.database = TextEdit::new("staging_db");
+    draft.tunnel = Some(TunnelDraft::from_ssh(
+        "bastion.example.com",
+        22,
+        "jump",
+        "~/.ssh/id_ed25519",
+    ));
+    s.dialog = Some(draft);
+}
+
 fn scene_export_dialog(s: &mut State) {
     scene_browsing(s);
     crate::open_export_dialog(s, ExportSource::Browse);
@@ -2460,6 +2555,7 @@ mod tests {
     const DEFAULT_TEST_DB: &str = "postgresql://grimo:grimo-test@localhost:5433/grimo_test";
 
     static IMPORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static TUNNEL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn test_db_url() -> String {
         std::env::var("GRIMO_TEST_DB").unwrap_or_else(|_| DEFAULT_TEST_DB.to_string())
@@ -5138,7 +5234,8 @@ mod tests {
         config: &ConnectionConfig,
         ca_bundle: Option<&str>,
     ) -> Result<bool, String> {
-        let (mut client, info) = match exec::connect_worker_client_with_bundle(config, ca_bundle) {
+        let (mut client, info, _tunnel) =
+            match exec::connect_worker_client_with_bundle(config, ca_bundle) {
             Ok(connected) => connected,
             Err(ConnEvent::Failed(message)) => return Err(message),
             Err(other) => panic!("unexpected connect event: {other:?}"),
@@ -5211,6 +5308,279 @@ mod tests {
             !tls,
             "Disable must remain plaintext even when the server has ssl=on"
         );
+    }
+
+    fn ssh_test_key_path() -> String {
+        std::env::var("GRIMO_SSH_KEY").unwrap_or_else(|_| {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/target/grimo-ssh/id_ed25519"
+            )
+            .to_string()
+        })
+    }
+
+    fn tunnel_test_config(
+        host: &str,
+        port: u16,
+        database: &str,
+        ssl: SslMode,
+    ) -> ConnectionConfig {
+        ConnectionConfig {
+            id: ConnId(43),
+            name: "Tunnel test".into(),
+            host: host.into(),
+            port,
+            user: "grimo".into(),
+            auth: Auth::Password("grimo-test".into()),
+            database: database.into(),
+            ssl,
+            tunnel: Some(Tunnel::Ssh {
+                host: "127.0.0.1".into(),
+                port: 2222,
+                user: "grimo".into(),
+                key_path: ssh_test_key_path(),
+            }),
+            group: None,
+        }
+    }
+
+    fn ssh_tunnel_processes() -> usize {
+        let key = ssh_test_key_path();
+        let mut count = 0usize;
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().filter(|s| s.chars().all(|c| c.is_ascii_digit())) else {
+                continue;
+            };
+            if pid == "self" {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(entry.path().join("cmdline")) else {
+                continue;
+            };
+            let args: Vec<String> = bytes
+                .split(|byte| *byte == 0)
+                .filter(|part| !part.is_empty())
+                .map(|part| String::from_utf8_lossy(part).into_owned())
+                .collect();
+            let is_ssh = args
+                .first()
+                .is_some_and(|arg| arg == "ssh" || arg.ends_with("/ssh"));
+            if is_ssh && args.iter().any(|arg| arg == &key) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn wait_ssh_processes_gone() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while ssh_tunnel_processes() != 0 {
+            assert!(
+                Instant::now() < deadline,
+                "ssh tunnel child still running after worker exit"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_worker_connected(rx: &mpsc::Receiver<AppEvent>) -> ConnectionInfo {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match rx.try_recv() {
+                Ok(AppEvent::Conn(ConnEvent::Connected(info))) => return info,
+                Ok(AppEvent::Conn(ConnEvent::Failed(message))) => {
+                    panic!("tunnel connection failed: {message}")
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("worker channel closed before Connected")
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for tunnelled worker to connect"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn wait_worker_failed(rx: &mpsc::Receiver<AppEvent>) -> String {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match rx.try_recv() {
+                Ok(AppEvent::Conn(ConnEvent::Failed(message))) => return message,
+                Ok(AppEvent::Conn(ConnEvent::Connected(_))) => {
+                    panic!("tunnel unexpectedly connected")
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("worker channel closed before Failed")
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for tunnel failure"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn live_ssh_tunnel_connects_and_child_exits_on_worker_exit() {
+        let _guard = TUNNEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = tunnel_test_config("grimo-pg", 5432, "grimo_test", SslMode::Prefer);
+        let (tx, rx) = mpsc::channel();
+        let handle = exec::spawn_worker(config.clone(), tx, None);
+        let info = wait_worker_connected(&rx);
+        assert!(
+            info.server_version.contains("PostgreSQL"),
+            "unexpected server version: {}",
+            info.server_version
+        );
+        assert_eq!(info.config.tunnel, config.tunnel);
+        assert_eq!(
+            ssh_tunnel_processes(),
+            1,
+            "ssh child should be running while the tunnelled worker is alive"
+        );
+        handle.shutdown();
+        wait_ssh_processes_gone();
+
+        let (tx, rx) = mpsc::channel();
+        let handle = exec::spawn_worker(
+            tunnel_test_config("grimo-pg", 5432, "grimo_test", SslMode::Prefer),
+            tx,
+            None,
+        );
+        let _ = wait_worker_connected(&rx);
+        assert_eq!(ssh_tunnel_processes(), 1);
+        drop(handle);
+        wait_ssh_processes_gone();
+    }
+
+    #[test]
+    fn dead_ssh_tunnel_fails_cleanly_without_hanging() {
+        let _guard = TUNNEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut config = tunnel_test_config("grimo-pg", 5432, "grimo_test", SslMode::Prefer);
+        config.tunnel = Some(Tunnel::Ssh {
+            host: "127.0.0.1".into(),
+            port: 2299,
+            user: "grimo".into(),
+            key_path: ssh_test_key_path(),
+        });
+        let (tx, rx) = mpsc::channel();
+        let _handle = exec::spawn_worker(config, tx, None);
+        let message = wait_worker_failed(&rx);
+        assert!(!message.is_empty(), "failure should explain itself");
+        assert!(
+            !message.contains("grimo-test"),
+            "credentials leaked: {message}"
+        );
+        assert!(
+            !message.contains("postgres://"),
+            "connection URL leaked: {message}"
+        );
+        assert!(
+            !message.contains("PRIVATE KEY"),
+            "key material leaked: {message}"
+        );
+    }
+
+    #[test]
+    fn verify_full_over_tunnel_rejects_plaintext_server() {
+        let _guard = TUNNEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = tunnel_test_config("grimo-pg", 5432, "grimo_test", SslMode::VerifyFull);
+        let message = match exec::connect_worker_client_with_bundle(&config, Some(&ca_bundle_path()))
+        {
+            Err(ConnEvent::Failed(message)) => message,
+            Ok(_) => panic!("VerifyFull over tunnel against plaintext grimo-pg must fail"),
+            Err(other) => panic!("unexpected connect event: {other:?}"),
+        };
+        assert!(!message.is_empty(), "failure should explain itself");
+        assert!(
+            !message.contains("grimo-test"),
+            "credentials leaked: {message}"
+        );
+        wait_ssh_processes_gone();
+    }
+
+    #[test]
+    fn verify_full_over_tunnel_verifies_sni_against_original_host() {
+        let _guard = TUNNEL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config =
+            tunnel_test_config("grimo-pg-ssl", 5432, "grimo_ssl", SslMode::VerifyFull);
+        assert!(
+            connect_and_read_ssl(&config),
+            "VerifyFull over tunnel must negotiate TLS and validate grimo-pg-ssl by name"
+        );
+        wait_ssh_processes_gone();
+    }
+
+    #[test]
+    fn dialog_tunnel_validation_and_persistence() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "new-connection");
+        click_key(&mut rt, "use-tunnel");
+        assert!(
+            rt.state
+                .dialog
+                .as_ref()
+                .is_some_and(|draft| draft.tunnel.is_some()),
+            "use-tunnel should show the SSH fields"
+        );
+        fill_new_connection(
+            &mut rt,
+            "Bastioned",
+            "db.private",
+            "5432",
+            "app",
+            "secret",
+            "app_db",
+        );
+        click_key(&mut rt, "dialog-save");
+        assert!(
+            rt.state.dialog.is_some(),
+            "missing tunnel fields must block save"
+        );
+        type_into(&mut rt, "draft-tunnel-host", "bastion.example.com");
+        replace_into(&mut rt, "draft-tunnel-port", "2222");
+        type_into(&mut rt, "draft-tunnel-user", "jump");
+        type_into(&mut rt, "draft-tunnel-key", "~/.ssh/id_ed25519");
+        click_key(&mut rt, "dialog-save");
+        assert!(rt.state.dialog.is_none(), "valid tunnel save closes dialog");
+        let saved = rt.state.conns.last().expect("saved connection");
+        assert_eq!(
+            saved.tunnel,
+            Some(Tunnel::Ssh {
+                host: "bastion.example.com".into(),
+                port: 2222,
+                user: "jump".into(),
+                key_path: "~/.ssh/id_ed25519".into(),
+            })
+        );
+        click_key(&mut rt, "conn-2");
+        click_key(&mut rt, "edit-connection");
+        let draft = rt.state.dialog.as_ref().expect("edit dialog opens");
+        let tunnel = draft.tunnel.as_ref().expect("tunnel prefilled");
+        assert_eq!(tunnel.host.text, "bastion.example.com");
+        assert_eq!(tunnel.port.text, "2222");
+        assert_eq!(tunnel.user.text, "jump");
+        assert_eq!(tunnel.key_path.text, "~/.ssh/id_ed25519");
     }
 
     #[test]

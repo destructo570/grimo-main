@@ -8,14 +8,15 @@ use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
     Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
-    SidebarRow, SidebarSection, Spinner, Table, TabStrip, TableColumn, TextField, TextInput, Tree,
+    SidebarRow, SidebarSection, Spinner, Switch, Table, TabStrip, TableColumn, TextField,
+    TextInput, Tree,
 };
 
 use crate::export::ExportFormat;
 use crate::import;
 use crate::model::{
     BrowsePage, BrowseState, CatalogState, ConnectionConfig, ConnectionState, EditAction,
-    QueryResult, QueryState, SqlValue,
+    QueryResult, QueryState, SqlValue, Tunnel,
 };
 use crate::{
     CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode, State,
@@ -27,8 +28,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let conn_row = |config: &ConnectionConfig| {
         let id = config.id;
+        let subtitle = match &config.tunnel {
+            Some(Tunnel::Ssh { host, .. }) => {
+                format!("{}:{} via {}", config.host, config.port, host)
+            }
+            None => format!("{}:{}", config.host, config.port),
+        };
         SidebarRow::new(config.name.clone())
-            .subtitle(format!("{}:{}", config.host, config.port))
+            .subtitle(subtitle)
             .selected(s.selected == Some(id))
             .on_select(move |s: &mut State, _: &mut Tx| s.selected = Some(id))
             .build(k)
@@ -351,7 +358,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             port = port.description("Port must be a number");
         }
 
-        let form = col()
+        let mut form = col()
             .w_full()
             .gap(12.0)
             .child(
@@ -361,6 +368,102 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .build(k)
                     .key("draft-name"),
             )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(text("Connect via SSH").font(k.ty.ui))
+                    .child(
+                        Switch::new(draft.tunnel.is_some())
+                            .label("Connect via SSH")
+                            .on_toggle(|s: &mut State| crate::toggle_dialog_tunnel(s))
+                            .build(k)
+                            .h(24.0)
+                            .key("use-tunnel"),
+                    ),
+            );
+
+        if let Some(tunnel) = draft.tunnel.as_ref() {
+            let tunnel_port_invalid = tunnel.port_value().is_none();
+            let mut tunnel_port = TextInput::new(&tunnel.port)
+                .label("SSH port")
+                .placeholder("22")
+                .width(None)
+                .invalid(tunnel_port_invalid)
+                .on_edit(|s: &mut State| {
+                    &mut s.dialog
+                        .as_mut()
+                        .expect("dialog open")
+                        .tunnel
+                        .as_mut()
+                        .expect("tunnel enabled")
+                        .port
+                });
+            if tunnel_port_invalid {
+                tunnel_port = tunnel_port.description("SSH port must be a number");
+            }
+            form = form.child(
+                col()
+                    .key("ssh-tunnel-fields")
+                    .w_full()
+                    .gap(8.0)
+                    .child(text("SSH tunnel").font(k.ty.ui).color(k.c.text_muted))
+                    .child(
+                        TextField::new("SSH host", &tunnel.host)
+                            .placeholder("bastion.example.com")
+                            .on_edit(|s: &mut State| {
+                                &mut s.dialog
+                                    .as_mut()
+                                    .expect("dialog open")
+                                    .tunnel
+                                    .as_mut()
+                                    .expect("tunnel enabled")
+                                    .host
+                            })
+                            .build(k)
+                            .key("draft-tunnel-host"),
+                    )
+                    .child(
+                        Field::new()
+                            .label("SSH port")
+                            .control(tunnel_port.build(k).key("draft-tunnel-port"))
+                            .build(k),
+                    )
+                    .child(
+                        TextField::new("SSH user", &tunnel.user)
+                            .placeholder("ssh user")
+                            .on_edit(|s: &mut State| {
+                                &mut s.dialog
+                                    .as_mut()
+                                    .expect("dialog open")
+                                    .tunnel
+                                    .as_mut()
+                                    .expect("tunnel enabled")
+                                    .user
+                            })
+                            .build(k)
+                            .key("draft-tunnel-user"),
+                    )
+                    .child(
+                        TextField::new("Key path", &tunnel.key_path)
+                            .placeholder("~/.ssh/id_ed25519")
+                            .on_edit(|s: &mut State| {
+                                &mut s.dialog
+                                    .as_mut()
+                                    .expect("dialog open")
+                                    .tunnel
+                                    .as_mut()
+                                    .expect("tunnel enabled")
+                                    .key_path
+                            })
+                            .build(k)
+                            .key("draft-tunnel-key"),
+                    ),
+            );
+        }
+
+        form = form
             .child(
                 TextField::new("Group", &draft.group)
                     .placeholder("Optional")
