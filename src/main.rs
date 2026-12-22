@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod exec;
+mod export;
 mod model;
 mod store;
 mod view;
@@ -12,6 +13,7 @@ use std::time::Duration;
 
 use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 
+use export::ExportFormat;
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
     CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
@@ -57,6 +59,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
     ("dialog-new", scene_dialog_new),
+    ("export-dialog", scene_export_dialog),
 ];
 
 pub struct ConnectionDraft {
@@ -127,6 +130,27 @@ impl ConnectionDraft {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportSource {
+    Browse,
+    Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportStatus {
+    Success(String),
+    Error(String),
+}
+
+pub struct ExportDialogState {
+    pub format: ExportFormat,
+    pub path: TextEdit,
+    pub table_name: TextEdit,
+    pub source: ExportSource,
+    pub format_open: bool,
+    pub status: Option<ExportStatus>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionState {
     Hidden,
@@ -178,6 +202,7 @@ pub struct State {
     pub next_tab_id: u64,
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
+    pub export_dialog: Option<ExportDialogState>,
     pub next_conn_id: u64,
     pub store_path: PathBuf,
     pub events_rx: Receiver<AppEvent>,
@@ -236,6 +261,7 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         next_tab_id: 2,
         db: None,
         dialog: None,
+        export_dialog: None,
         next_conn_id,
         store_path,
         events_rx,
@@ -329,6 +355,7 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
         s.editing_cell = None;
         s.cell_edit = TextEdit::default();
         s.pk_column.clear();
+        s.export_dialog = None;
         query_changed = clear_query_tabs(s);
     }
     s.conn != before || catalog_changed || browse_changed || query_changed
@@ -1295,6 +1322,151 @@ pub fn close_dialog(s: &mut State) {
     s.dialog = None;
 }
 
+pub fn close_export_dialog(s: &mut State) {
+    s.export_dialog = None;
+}
+
+fn default_export_path(extension: &str) -> String {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("Downloads")
+        .join(format!("grimo-export.{extension}"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn with_export_extension(path: &str, extension: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = PathBuf::from(trimmed);
+    if out.extension().and_then(|value| value.to_str()) == Some(extension) {
+        return out.to_string_lossy().into_owned();
+    }
+    out.set_extension(extension);
+    out.to_string_lossy().into_owned()
+}
+
+fn set_export_status(s: &mut State, status: ExportStatus) {
+    if let Some(dialog) = s.export_dialog.as_mut() {
+        dialog.status = Some(status);
+    }
+}
+
+pub fn open_export_dialog(s: &mut State, source: ExportSource) {
+    let table_name = match source {
+        ExportSource::Browse => {
+            let BrowseState::Loaded(target, _, _) = &s.browse else {
+                return;
+            };
+            target.name.clone()
+        }
+        ExportSource::Query => {
+            let Some(tab) = s.current_tab() else {
+                return;
+            };
+            if !matches!(tab.query, QueryState::Results(_)) {
+                return;
+            }
+            String::from("exported_data")
+        }
+    };
+    let format = ExportFormat::Csv;
+    s.export_dialog = Some(ExportDialogState {
+        format,
+        path: TextEdit::new(default_export_path(format.extension())),
+        table_name: TextEdit::new(table_name),
+        source,
+        format_open: false,
+        status: None,
+    });
+}
+
+pub fn toggle_export_format_menu(s: &mut State) {
+    if let Some(dialog) = s.export_dialog.as_mut() {
+        dialog.format_open = !dialog.format_open;
+    }
+}
+
+pub fn close_export_format_menu(s: &mut State) {
+    if let Some(dialog) = s.export_dialog.as_mut() {
+        dialog.format_open = false;
+    }
+}
+
+pub fn set_export_format(s: &mut State, format: ExportFormat) {
+    if let Some(dialog) = s.export_dialog.as_mut() {
+        dialog.format = format;
+        dialog.format_open = false;
+        dialog.status = None;
+        dialog.path = TextEdit::new(with_export_extension(&dialog.path.text, format.extension()));
+    }
+}
+
+pub fn choose_export_format(s: &mut State, value: &str) {
+    if let Some(format) = ExportFormat::from_extension(value) {
+        set_export_format(s, format);
+    }
+}
+
+pub fn export_now(s: &mut State) {
+    let Some(dialog) = s.export_dialog.as_ref() else {
+        return;
+    };
+    let source = dialog.source;
+    let format = dialog.format;
+    let raw_path = dialog.path.text.trim().to_string();
+    let raw_table = dialog.table_name.text.trim().to_string();
+    if raw_path.is_empty() {
+        set_export_status(s, ExportStatus::Error("Export path is required".into()));
+        return;
+    }
+    if format == ExportFormat::Sql && raw_table.is_empty() {
+        set_export_status(
+            s,
+            ExportStatus::Error("Table name is required for SQL export".into()),
+        );
+        return;
+    }
+    let corrected_path = with_export_extension(&raw_path, format.extension());
+    let path = PathBuf::from(&corrected_path);
+    if path.file_name().is_none() || path.is_dir() {
+        set_export_status(s, ExportStatus::Error("Export path must name a file".into()));
+        return;
+    }
+    let result = match source {
+        ExportSource::Browse => match &s.browse {
+            BrowseState::Loaded(_, _, page) => page.result.clone(),
+            _ => {
+                set_export_status(s, ExportStatus::Error("No browsed page is loaded".into()));
+                return;
+            }
+        },
+        ExportSource::Query => match s.current_tab().map(|tab| &tab.query) {
+            Some(QueryState::Results(result)) => result.clone(),
+            _ => {
+                set_export_status(s, ExportStatus::Error("No query results are loaded".into()));
+                return;
+            }
+        },
+    };
+    if let Some(dialog) = s.export_dialog.as_mut() {
+        dialog.path = TextEdit::new(corrected_path);
+    }
+    let table = (format == ExportFormat::Sql).then_some(raw_table.as_str());
+    let status = match export::write_file(&path, &result, format, table) {
+        Ok(()) => ExportStatus::Success(format!(
+            "Exported {} rows to {}",
+            result.rows.len(),
+            path.display()
+        )),
+        Err(error) => ExportStatus::Error(format!("Export failed: {error}")),
+    };
+    set_export_status(s, status);
+}
+
 pub fn delete_selected(s: &mut State) {
     let Some(id) = s.selected else { return };
     s.conns.retain(|config| config.id != id);
@@ -1582,6 +1754,11 @@ fn scene_dialog_new(s: &mut State) {
     s.selected = Some(ConnId(1));
     s.conn = ConnectionState::Disconnected;
     s.dialog = Some(ConnectionDraft::new());
+}
+
+fn scene_export_dialog(s: &mut State) {
+    scene_browsing(s);
+    crate::open_export_dialog(s, ExportSource::Browse);
 }
 
 fn main() {
@@ -3625,9 +3802,244 @@ mod tests {
             .expect("cleanup delete toggle items");
     }
 
+    fn csv_cell(field: &str) -> String {
+        if !field.contains([',', '"', '\n', '\r']) {
+            return field.to_string();
+        }
+        let mut out = String::from("\"");
+        for ch in field.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    }
+
+    #[test]
+    fn live_browse_export_csv_and_sql_replay() {
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_export_replay;
+                 DROP TABLE IF EXISTS grimo_export_items;
+                 CREATE TABLE grimo_export_items (
+                     id BIGINT PRIMARY KEY,
+                     label TEXT NOT NULL
+                 );",
+            )
+            .expect("create export seed table");
+        let seed: [(i64, &str); 4] = [
+            (1, "plain"),
+            (2, "a,b"),
+            (3, "say \"hi\""),
+            (4, "line1\nline2"),
+        ];
+        for (id, label) in seed {
+            client
+                .execute(
+                    "INSERT INTO grimo_export_items (id, label) VALUES ($1, $2)",
+                    &[&id, &label],
+                )
+                .expect("insert export seed row");
+        }
+
+        let dir = std::env::temp_dir().join(format!("grimo-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create export test dir");
+        let csv_path = dir.join("items.csv");
+        let sql_path = dir.join("items.sql");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_export_items");
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "export");
+        rt.frame(1.0 / 60.0);
+        let dialog = rt.state.export_dialog.as_ref().expect("export dialog open");
+        assert_eq!(dialog.source, ExportSource::Browse);
+        assert_eq!(dialog.format, ExportFormat::Csv);
+        assert_eq!(dialog.table_name.text, "grimo_export_items");
+        assert!(dialog.path.text.ends_with("grimo-export.csv"));
+        assert!(rt.find("export-dialog-dialog").is_some());
+        assert!(rt.find("export-path").is_some());
+        assert!(rt.find("export-table").is_some());
+
+        rt.update(|s, _| crate::set_export_format(s, ExportFormat::Csv));
+        rt.frame(0.0);
+        replace_into(&mut rt, "export-path", csv_path.to_str().expect("utf8 path"));
+        click_key(&mut rt, "export-run");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.export_dialog.is_some(), "success keeps dialog open");
+        match rt
+            .state
+            .export_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.status.as_ref())
+        {
+            Some(ExportStatus::Success(message)) => {
+                assert!(message.contains("4 rows"), "unexpected status: {message}");
+            }
+            other => panic!("expected export success, got {other:?}"),
+        }
+        assert!(rt.find("export-status").is_some());
+
+        let rows = client
+            .query("SELECT id, label FROM grimo_export_items ORDER BY id", &[])
+            .expect("query export seed rows directly");
+        let mut expected = String::from("id,label\r\n");
+        for row in &rows {
+            let id: i64 = row.get(0);
+            let label: String = row.get(1);
+            expected.push_str(&format!("{id},{}", csv_cell(&label)));
+            expected.push_str("\r\n");
+        }
+        assert!(expected.contains("\"a,b\""), "{expected}");
+        assert!(expected.contains("\"say \"\"hi\"\"\""), "{expected}");
+        assert!(expected.contains("\"line1\nline2\""), "{expected}");
+        let written = std::fs::read_to_string(&csv_path).expect("read exported csv");
+        assert_eq!(written, expected);
+
+        rt.update(|s, _| crate::set_export_format(s, ExportFormat::Sql));
+        rt.frame(0.0);
+        let dialog = rt.state.export_dialog.as_ref().expect("dialog still open");
+        assert_eq!(dialog.format, ExportFormat::Sql);
+        assert!(
+            dialog.path.text.ends_with(".sql"),
+            "path {}",
+            dialog.path.text
+        );
+        replace_into(&mut rt, "export-table", "grimo_export_replay");
+        replace_into(&mut rt, "export-path", sql_path.to_str().expect("utf8 path"));
+        click_key(&mut rt, "export-run");
+        rt.frame(1.0 / 60.0);
+        match rt
+            .state
+            .export_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.status.as_ref())
+        {
+            Some(ExportStatus::Success(message)) => {
+                assert!(message.contains("4 rows"), "unexpected status: {message}");
+            }
+            other => panic!("expected sql export success, got {other:?}"),
+        }
+        let sql = std::fs::read_to_string(&sql_path).expect("read exported sql");
+        assert!(sql.contains("INSERT INTO \"grimo_export_replay\""), "{sql}");
+
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_export_replay;
+                 CREATE TABLE grimo_export_replay (
+                     id BIGINT,
+                     label TEXT
+                 );",
+            )
+            .expect("create replay table");
+        client.batch_execute(&sql).expect("replay exported sql");
+        let replay = client
+            .query("SELECT id, label FROM grimo_export_replay ORDER BY id", &[])
+            .expect("query replay rows");
+        let original: Vec<(i64, String)> = rows
+            .iter()
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1)))
+            .collect();
+        let replayed: Vec<(i64, String)> = replay
+            .iter()
+            .map(|row| (row.get::<_, i64>(0), row.get::<_, String>(1)))
+            .collect();
+        assert_eq!(replayed, original);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_export_replay;
+                 DROP TABLE IF EXISTS grimo_export_items;",
+            )
+            .expect("cleanup export tables");
+    }
+
+    #[test]
+    fn live_query_export_json_round_trip() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        type_into(
+            &mut rt,
+            "query-editor",
+            "SELECT 1 AS one, 1.5::float8 AS ratio, true AS flag, 'a\"b' AS label, NULL::text AS note, '\\x0102'::bytea AS payload",
+        );
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected query results, got {:?}", active_query(&rt));
+        };
+        assert_eq!(result.rows.len(), 1);
+        rt.frame(1.0 / 60.0);
+        click_key(&mut rt, "export");
+        rt.frame(1.0 / 60.0);
+        let dialog = rt.state.export_dialog.as_ref().expect("query export dialog");
+        assert_eq!(dialog.source, ExportSource::Query);
+        assert_eq!(dialog.table_name.text, "exported_data");
+        assert!(dialog.path.text.ends_with("grimo-export.csv"));
+        assert!(rt.find("export-table").is_none());
+
+        let dir = std::env::temp_dir().join(format!(
+            "grimo-query-export-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create query export dir");
+        let json_path = dir.join("result.json");
+
+        rt.update(|s, _| crate::set_export_format(s, ExportFormat::Json));
+        rt.frame(0.0);
+        let dialog = rt.state.export_dialog.as_ref().expect("dialog still open");
+        assert_eq!(dialog.format, ExportFormat::Json);
+        assert!(
+            dialog.path.text.ends_with(".json"),
+            "path {}",
+            dialog.path.text
+        );
+        replace_into(&mut rt, "export-path", json_path.to_str().expect("utf8 path"));
+        click_key(&mut rt, "export-run");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.state.export_dialog.is_some(), "success keeps dialog open");
+        match rt
+            .state
+            .export_dialog
+            .as_ref()
+            .and_then(|dialog| dialog.status.as_ref())
+        {
+            Some(ExportStatus::Success(message)) => {
+                assert!(message.contains("1 rows"), "unexpected status: {message}");
+            }
+            other => panic!("expected json export success, got {other:?}"),
+        }
+        let text = std::fs::read_to_string(&json_path).expect("read exported json");
+        let parsed: serde_json::Value = serde_json::from_str(&text).expect("json parses");
+        assert_eq!(
+            parsed,
+            serde_json::json!([{
+                "one": 1,
+                "ratio": 1.5,
+                "flag": true,
+                "label": "a\"b",
+                "note": null,
+                "payload": "\\x0102",
+            }])
+        );
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn accessibility_audit_passes_in_every_scene() {
         assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));
+        assert!(SCENES.iter().any(|(name, _)| *name == "export-dialog"));
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
         assert!(SCENES.iter().any(|(name, _)| *name == "tabs"));
         assert!(SCENES.iter().any(|(name, _)| *name == "autocomplete"));

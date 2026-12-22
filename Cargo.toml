@@ -13,6 +13,7 @@ rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "ff6114
 postgres = "0.19.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+rust_xlsxwriter = "0.79"
 
 
 [profile.rune-hot]

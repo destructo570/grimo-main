@@ -10,11 +10,12 @@ use rune_kit::{
     SidebarRow, SidebarSection, Spinner, Table, TabStrip, TableColumn, TextField, TextInput, Tree,
 };
 
+use crate::export::ExportFormat;
 use crate::model::{
     BrowsePage, BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState,
     SqlValue,
 };
-use crate::{CompletionState, SchemaNode, State};
+use crate::{CompletionState, ExportSource, ExportStatus, SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
@@ -377,6 +378,92 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(k, &mut layer);
     }
 
+    if let Some(dialog) = s.export_dialog.as_ref() {
+        let format = dialog.format;
+        let source = dialog.source;
+        let path_empty = dialog.path.text.trim().is_empty();
+        let table_empty = dialog.table_name.text.trim().is_empty();
+        let needs_table = format == ExportFormat::Sql;
+        let status = dialog.status.clone();
+        let options = ["csv", "json", "sql", "xlsx"];
+        let mut form = col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                Select::new("export-format", &options)
+                    .current(Some(format.extension()))
+                    .open(dialog.format_open)
+                    .label("Format")
+                    .on_toggle(|s: &mut State| crate::toggle_export_format_menu(s))
+                    .on_close(|s: &mut State| crate::close_export_format_menu(s))
+                    .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+                        crate::choose_export_format(s, value)
+                    })
+                    .build(k, &mut layer),
+            )
+            .child(
+                TextField::new("Path", &dialog.path)
+                    .placeholder("~/Downloads/grimo-export.csv")
+                    .on_edit(|s: &mut State| {
+                        &mut s.export_dialog.as_mut().expect("export dialog open").path
+                    })
+                    .build(k)
+                    .key("export-path"),
+            );
+        if source == ExportSource::Browse {
+            form = form.child(
+                TextField::new("Table", &dialog.table_name)
+                    .placeholder("table_name")
+                    .on_edit(|s: &mut State| {
+                        &mut s.export_dialog
+                            .as_mut()
+                            .expect("export dialog open")
+                            .table_name
+                    })
+                    .build(k)
+                    .key("export-table"),
+            );
+        }
+        if let Some(status) = status {
+            let (message, color) = match status {
+                ExportStatus::Success(message) => (message, k.c.text_muted),
+                ExportStatus::Error(message) => (message, k.c.danger.fg),
+            };
+            form = form.child(
+                text(message)
+                    .key("export-status")
+                    .font(k.ty.small)
+                    .color(color)
+                    .wrap(),
+            );
+        }
+        let buttons = row()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::close_export_dialog(s))
+                    .build(k)
+                    .key("export-close"),
+            )
+            .child(
+                Button::new("Export")
+                    .variant(ButtonVariant::Submit)
+                    .disabled(path_empty || (needs_table && table_empty))
+                    .on_press(|s: &mut State| crate::export_now(s))
+                    .build(k)
+                    .key("export-run"),
+            );
+        Dialog::new("export-dialog", "Export data")
+            .open(true)
+            .close_button(false)
+            .child(form)
+            .footer(buttons)
+            .on_close(|s: &mut State| crate::close_export_dialog(s))
+            .build(k, &mut layer);
+    }
+
     rune_kit::root(body, layer)
 }
 
@@ -482,6 +569,19 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 .build(k)
                 .key("close-tab"),
         );
+    if !(matches!(tab.query, QueryState::Idle)
+        && matches!(s.browse, BrowseState::Loaded(_, _, _)))
+    {
+        let has_results = matches!(tab.query, QueryState::Results(_));
+        toolbar = toolbar.child(
+            Button::new("Export")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!has_results)
+                .on_press(|s: &mut State| crate::open_export_dialog(s, ExportSource::Query))
+                .build(k)
+                .key("export"),
+        );
+    }
     if let QueryState::Results(result) = &tab.query {
         toolbar = toolbar.child(
             text(format!("{:.1} ms", result.execution_ms))
@@ -903,6 +1003,15 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                         .on_press(|s: &mut State| crate::browse_next(s))
                         .build(k)
                         .key("browse-next"),
+                )
+                .child(
+                    Button::new("Export")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| {
+                            crate::open_export_dialog(s, ExportSource::Browse)
+                        })
+                        .build(k)
+                        .key("export"),
                 );
 
             let mut pane = shell(format!("{}.{}", target.schema, target.name));
