@@ -6527,4 +6527,377 @@ mod tests {
             assert!(issues.is_empty(), "scene {name}: {issues:?} a11y issues");
         }
     }
+
+    fn perf_stat_ms(values: &[f64]) -> (f64, f64, f64) {
+        let mut sorted = values.to_vec();
+        sorted.sort_by(|a, b| a.partial_cmp(b).expect("finite perf sample"));
+        let n = sorted.len();
+        let median = if n % 2 == 1 {
+            sorted[n / 2]
+        } else {
+            (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+        };
+        (median, sorted[0], sorted[n - 1])
+    }
+
+    fn perf_rss_mb() -> f64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|value| value.parse::<f64>().ok())
+                {
+                    return kb / 1024.0;
+                }
+            }
+        }
+        f64::NAN
+    }
+
+    fn perf_wait_until(
+        rt: &mut Runtime<State>,
+        what: &str,
+        mut done: impl FnMut(&Runtime<State>) -> bool,
+    ) -> Instant {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        if done(rt) {
+            return Instant::now();
+        }
+        loop {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("connection failed while waiting for {what}: {message}");
+            }
+            if let CatalogState::Failed(message) = &rt.state.catalog {
+                panic!("catalog failed while waiting for {what}: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {what}, conn {:?}, catalog {:?}",
+                rt.state.conn,
+                rt.state.catalog
+            );
+            rt.frame(1.0 / 60.0);
+            if done(rt) {
+                return Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn perf_query_done(rt: &Runtime<State>) -> bool {
+        matches!(
+            active_query(rt),
+            QueryState::Results(_) | QueryState::Error(_)
+        )
+    }
+
+    struct PerfQueryRun {
+        total_ms: f64,
+        click_ms: f64,
+        state_ms: f64,
+        render_frame_ms: f64,
+        execution_ms: f64,
+        rows: usize,
+    }
+
+    fn perf_time_query(rt: &mut Runtime<State>) -> PerfQueryRun {
+        let started = Instant::now();
+        click_key(rt, "run-query");
+        let click_ms = started.elapsed().as_secs_f64() * 1e3;
+        if !perf_query_done(rt) {
+            perf_wait_until(rt, "query results", |rt| perf_query_done(rt));
+        }
+        let state_ms = started.elapsed().as_secs_f64() * 1e3;
+        let (execution_ms, rows) = match active_query(rt) {
+            QueryState::Results(result) => (result.execution_ms, result.rows.len()),
+            QueryState::Error(message) => panic!("perf query failed: {message}"),
+            other => panic!("expected settled query, got {other:?}"),
+        };
+        let frame_started = Instant::now();
+        rt.frame(1.0 / 60.0);
+        let render_frame_ms = frame_started.elapsed().as_secs_f64() * 1e3;
+        let total_ms = started.elapsed().as_secs_f64() * 1e3;
+        assert!(
+            rows == 0 || rt.find("results-table-1").is_some(),
+            "results grid should mount after the settle frame"
+        );
+        PerfQueryRun {
+            total_ms,
+            click_ms,
+            state_ms,
+            render_frame_ms,
+            execution_ms,
+            rows,
+        }
+    }
+
+    fn perf_print_series(label: &str, unit: &str, values: &[f64]) {
+        let (median, min, max) = perf_stat_ms(values);
+        println!(
+            "perf {label}: n={} median={median:.3}{unit} min={min:.3}{unit} max={max:.3}{unit}",
+            values.len()
+        );
+    }
+
+    fn perf_wait_connected_and_catalog(rt: &mut Runtime<State>) -> (f64, f64) {
+        click_key(rt, "conn-1");
+        let started = Instant::now();
+        click_key(rt, "connect");
+        let connected_at = perf_wait_until(rt, "Connected", |rt| {
+            matches!(rt.state.conn, ConnectionState::Connected(_))
+        });
+        let connect_ms = connected_at.duration_since(started).as_secs_f64() * 1e3;
+        let loaded_at = perf_wait_until(rt, "Catalog Loaded", |rt| {
+            matches!(rt.state.catalog, CatalogState::Loaded(_))
+        });
+        let catalog_ms = loaded_at.duration_since(connected_at).as_secs_f64() * 1e3;
+        (connect_ms, catalog_ms)
+    }
+
+    #[test]
+    #[ignore = "perf measurement; run explicitly with -- --ignored --nocapture"]
+    fn perf_catalog_latency() {
+        const RUNS: usize = 5;
+        let mut connect_click = Vec::new();
+        let mut connected_to_loaded = Vec::new();
+        for run in 0..RUNS {
+            let mut rt = test_runtime(State::default());
+            click_key(&mut rt, "conn-1");
+            let started = Instant::now();
+            click_key(&mut rt, "connect");
+            let connected_at = perf_wait_until(&mut rt, "Connected", |rt| {
+                matches!(rt.state.conn, ConnectionState::Connected(_))
+            });
+            let connect_ms = connected_at.duration_since(started).as_secs_f64() * 1e3;
+            let loaded_at = perf_wait_until(&mut rt, "Catalog Loaded", |rt| {
+                matches!(rt.state.catalog, CatalogState::Loaded(_))
+            });
+            let catalog_ms = loaded_at.duration_since(connected_at).as_secs_f64() * 1e3;
+            println!(
+                "perf_catalog_latency run {run}: click_to_connected_ms={connect_ms:.3} connected_to_loaded_ms={catalog_ms:.3}"
+            );
+            connect_click.push(connect_ms);
+            connected_to_loaded.push(catalog_ms);
+            if let Some(handle) = rt.state.db.take() {
+                handle.shutdown();
+            }
+        }
+        perf_print_series("catalog_latency click_to_connected", "ms", &connect_click);
+        perf_print_series(
+            "catalog_latency connected_to_loaded",
+            "ms",
+            &connected_to_loaded,
+        );
+    }
+
+    #[test]
+    #[ignore = "perf measurement; run explicitly with -- --ignored --nocapture"]
+    fn perf_query_to_render() {
+        const RUNS: usize = 5;
+        let mut cold_connect = Vec::new();
+        let mut cold_connected_to_render = Vec::new();
+        let mut cold_click_to_render = Vec::new();
+        let mut cold_execution = Vec::new();
+        for run in 0..RUNS {
+            let mut state = State::default();
+            state
+                .current_tab_mut()
+                .expect("default state has a query tab")
+                .edit = TextEdit::new("SELECT 1 AS one");
+            let mut rt = test_runtime(state);
+            click_key(&mut rt, "conn-1");
+            let connect_started = Instant::now();
+            click_key(&mut rt, "connect");
+            let connected_at = perf_wait_until(&mut rt, "Connected", |rt| {
+                matches!(rt.state.conn, ConnectionState::Connected(_))
+            });
+            let connect_ms = connected_at.duration_since(connect_started).as_secs_f64() * 1e3;
+            click_key(&mut rt, "run-query");
+            if !perf_query_done(&rt) {
+                perf_wait_until(&mut rt, "cold query results", |rt| {
+                    perf_query_done(rt)
+                });
+            }
+            rt.frame(1.0 / 60.0);
+            let rendered_at = Instant::now();
+            let connected_to_render_ms =
+                rendered_at.duration_since(connected_at).as_secs_f64() * 1e3;
+            let click_to_render_ms =
+                rendered_at.duration_since(connect_started).as_secs_f64() * 1e3;
+            let execution_ms = match active_query(&rt) {
+                QueryState::Results(result) => {
+                    assert_eq!(result.rows.len(), 1, "cold SELECT 1 should return one row");
+                    result.execution_ms
+                }
+                QueryState::Error(message) => panic!("cold query failed: {message}"),
+                other => panic!("cold query did not settle: {other:?}"),
+            };
+            assert!(
+                rt.find("results-table-1").is_some(),
+                "cold results grid should mount"
+            );
+            println!(
+                "perf_query_to_render cold run {run}: click_to_connected_ms={connect_ms:.3} connected_to_rendered_ms={connected_to_render_ms:.3} click_connect_to_rendered_ms={click_to_render_ms:.3} worker_execution_ms={execution_ms:.3}"
+            );
+            cold_connect.push(connect_ms);
+            cold_connected_to_render.push(connected_to_render_ms);
+            cold_click_to_render.push(click_to_render_ms);
+            cold_execution.push(execution_ms);
+            if let Some(handle) = rt.state.db.take() {
+                handle.shutdown();
+            }
+        }
+        perf_print_series(
+            "query_to_render cold click_to_connected",
+            "ms",
+            &cold_connect,
+        );
+        perf_print_series(
+            "query_to_render cold connected_to_rendered",
+            "ms",
+            &cold_connected_to_render,
+        );
+        perf_print_series(
+            "query_to_render cold connect_click_to_rendered",
+            "ms",
+            &cold_click_to_render,
+        );
+        perf_print_series(
+            "query_to_render cold worker_execution",
+            "ms",
+            &cold_execution,
+        );
+
+        let mut rt = test_runtime(State::default());
+        let _ = perf_wait_connected_and_catalog(&mut rt);
+        let queries = [
+            (
+                "trivial_select_1",
+                "SELECT 1 AS one, 'alpha' AS t",
+                1usize,
+            ),
+            (
+                "moderate_10k_rows",
+                "SELECT g AS id, 'row-' || g AS payload FROM generate_series(1, 10000) AS g",
+                10_000usize,
+            ),
+        ];
+        for (label, sql, expected_rows) in queries {
+            replace_into(&mut rt, "query-editor", sql);
+            let mut total = Vec::new();
+            let mut click = Vec::new();
+            let mut state = Vec::new();
+            let mut render = Vec::new();
+            let mut exec = Vec::new();
+            for run in 0..RUNS {
+                let result = perf_time_query(&mut rt);
+                assert_eq!(
+                    result.rows, expected_rows,
+                    "{label} run {run} row count mismatch"
+                );
+                println!(
+                    "perf_query_to_render {label} run {run}: total_ms={:.3} click_helper_ms={:.3} state_ms={:.3} render_frame_ms={:.3} worker_execution_ms={:.3}",
+                    result.total_ms,
+                    result.click_ms,
+                    result.state_ms,
+                    result.render_frame_ms,
+                    result.execution_ms
+                );
+                total.push(result.total_ms);
+                click.push(result.click_ms);
+                state.push(result.state_ms);
+                render.push(result.render_frame_ms);
+                exec.push(result.execution_ms);
+            }
+            perf_print_series(&format!("query_to_render {label} click_to_rendered"), "ms", &total);
+            perf_print_series(&format!("query_to_render {label} click_helper"), "ms", &click);
+            perf_print_series(&format!("query_to_render {label} click_to_results_state"), "ms", &state);
+            perf_print_series(&format!("query_to_render {label} result_render_frame"), "ms", &render);
+            perf_print_series(&format!("query_to_render {label} worker_execution"), "ms", &exec);
+        }
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
+    #[ignore = "perf measurement; run explicitly with -- --ignored --nocapture"]
+    fn perf_large_result() {
+        const RUNS: usize = 5;
+        const SQL: &str = "SELECT g AS id, md5(g::text) AS payload FROM generate_series(1, 100000) AS g";
+        let mut rt = test_runtime(State::default());
+        let _ = perf_wait_connected_and_catalog(&mut rt);
+        replace_into(&mut rt, "query-editor", SQL);
+        let mut total = Vec::new();
+        let mut click = Vec::new();
+        let mut state = Vec::new();
+        let mut render = Vec::new();
+        let mut exec = Vec::new();
+        let mut rss_delta = Vec::new();
+        let mut first_rss_delta = f64::NAN;
+        for run in 0..RUNS {
+            let rss_before = perf_rss_mb();
+            let result = perf_time_query(&mut rt);
+            let rss_after = perf_rss_mb();
+            let delta = rss_after - rss_before;
+            if run == 0 {
+                first_rss_delta = delta;
+            }
+            assert_eq!(result.rows, 100_000);
+            println!(
+                "perf_large_result run {run}: total_ms={:.3} click_helper_ms={:.3} state_ms={:.3} render_frame_ms={:.3} worker_execution_ms={:.3} rss_before_mb={rss_before:.1} rss_after_mb={rss_after:.1} rss_delta_mb={delta:.1}",
+                result.total_ms,
+                result.click_ms,
+                result.state_ms,
+                result.render_frame_ms,
+                result.execution_ms
+            );
+            total.push(result.total_ms);
+            click.push(result.click_ms);
+            state.push(result.state_ms);
+            render.push(result.render_frame_ms);
+            exec.push(result.execution_ms);
+            rss_delta.push(delta);
+        }
+        println!(
+            "perf_large_result first_run_rss_delta_mb={first_rss_delta:.1} last_rss_delta_mb={:.1}",
+            rss_delta[rss_delta.len() - 1]
+        );
+        perf_print_series("large_result click_to_rendered", "ms", &total);
+        perf_print_series("large_result click_helper", "ms", &click);
+        perf_print_series("large_result click_to_results_state", "ms", &state);
+        perf_print_series("large_result result_render_frame", "ms", &render);
+        perf_print_series("large_result worker_execution", "ms", &exec);
+        let non_exec: Vec<f64> = state
+            .iter()
+            .zip(exec.iter())
+            .map(|(s, e)| s - e)
+            .collect();
+        perf_print_series(
+            "large_result non_execute_state_overhead",
+            "ms",
+            &non_exec,
+        );
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+
+        let mut client = connect_test_db();
+        let fetch_started = Instant::now();
+        let rows = client.query(SQL, &[]).expect("direct 100k query");
+        let direct_fetch_ms = fetch_started.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(rows.len(), 100_000);
+        let mapping_started = Instant::now();
+        let mapped = crate::model::rows_from_pg(&rows);
+        let mapping_ms = mapping_started.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(mapped.len(), 100_000);
+        let (exec_median, _, _) = perf_stat_ms(&exec);
+        println!(
+            "perf_large_result mapping_probe: direct_fetch_ms={direct_fetch_ms:.3} rows_from_pg_ms={mapping_ms:.3} worker_exec_median_plus_mapping_ms={:.3}",
+            exec_median + mapping_ms
+        );
+    }
+
 }
