@@ -1,15 +1,24 @@
 //! Persistent worker-thread database executor.
 
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 
 use postgres::{Client, NoTls};
 
-use crate::model::{Auth, ConnEvent, ConnectionConfig, ConnectionInfo};
+use crate::model::{
+    Auth, Catalog, CatalogEvent, ColumnEntry, ConnEvent, ConnectionConfig, ConnectionInfo,
+    SchemaEntry, TableEntry, TableKind,
+};
+use crate::AppEvent;
+
+const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
+const CATALOG_COLUMNS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS table, a.attname AS column, format_type(a.atttypid, a.atttypmod) AS data_type, NOT a.attnotnull AS nullable, EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p' AND a.attnum = ANY (p.conkey)) AS primary_key FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relkind IN ('r','v') AND a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2, a.attnum";
 
 pub enum DbCommand {
     Shutdown,
+    LoadCatalog,
 }
 
 pub struct DbHandle {
@@ -20,12 +29,16 @@ impl DbHandle {
     pub fn shutdown(&self) {
         let _ = self.commands.send(DbCommand::Shutdown);
     }
+
+    pub fn load_catalog(&self) {
+        let _ = self.commands.send(DbCommand::LoadCatalog);
+    }
 }
 
 /// Connects on a dedicated thread, owns the client, and serves commands until shut down.
 pub fn spawn_worker(
     config: ConnectionConfig,
-    events: Sender<ConnEvent>,
+    events: Sender<AppEvent>,
     waker: Option<rune::Waker>,
 ) -> DbHandle {
     let (commands_tx, commands_rx) = mpsc::channel();
@@ -35,21 +48,42 @@ pub fn spawn_worker(
     let spawned = thread::Builder::new()
         .name("grimo-db-worker".into())
         .spawn(move || match connect_worker_client(&thread_config) {
-            Ok((client, info)) => {
-                send_event(&thread_events, ConnEvent::Connected(info), &thread_waker);
+            Ok((mut client, info)) => {
+                send_event(
+                    &thread_events,
+                    AppEvent::Conn(ConnEvent::Connected(info)),
+                    &thread_waker,
+                );
                 loop {
                     match commands_rx.recv() {
                         Ok(DbCommand::Shutdown) | Err(_) => break,
+                        Ok(DbCommand::LoadCatalog) => {
+                            let event = match load_catalog(&mut client, &thread_config) {
+                                Ok(catalog) => {
+                                    AppEvent::Catalog(CatalogEvent::Loaded(catalog))
+                                }
+                                Err(message) => {
+                                    AppEvent::Catalog(CatalogEvent::Failed(message))
+                                }
+                            };
+                            send_event(&thread_events, event, &thread_waker);
+                        }
                     }
                 }
                 drop(client);
             }
-            Err(event) => send_event(&thread_events, event, &thread_waker),
+            Err(event) => send_event(
+                &thread_events,
+                AppEvent::Conn(event),
+                &thread_waker,
+            ),
         });
     if let Err(err) = spawned {
         send_event(
             &events,
-            ConnEvent::Failed(format!("could not start connection worker: {err}")),
+            AppEvent::Conn(ConnEvent::Failed(format!(
+                "could not start connection worker: {err}"
+            ))),
             &waker,
         );
     }
@@ -58,11 +92,72 @@ pub fn spawn_worker(
     }
 }
 
-fn send_event(events: &Sender<ConnEvent>, event: ConnEvent, waker: &Option<rune::Waker>) {
+fn send_event(events: &Sender<AppEvent>, event: AppEvent, waker: &Option<rune::Waker>) {
     let _ = events.send(event);
     if let Some(wake) = waker.clone() {
         let _ = catch_unwind(AssertUnwindSafe(|| wake()));
     }
+}
+
+fn load_catalog(client: &mut Client, config: &ConnectionConfig) -> Result<Catalog, String> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<Catalog, String> {
+        let relations = client
+            .query(CATALOG_RELATIONS_SQL, &[])
+            .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        let columns = client
+            .query(CATALOG_COLUMNS_SQL, &[])
+            .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        Ok(build_catalog(&relations, &columns))
+    }));
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err("catalog worker panicked".into()),
+    }
+}
+
+fn build_catalog(relations: &[postgres::Row], columns: &[postgres::Row]) -> Catalog {
+    let mut catalog: Catalog = Vec::new();
+    let mut schema_indexes: HashMap<String, usize> = HashMap::new();
+    let mut table_indexes: HashMap<(String, String), (usize, usize)> = HashMap::new();
+    for row in relations {
+        let schema_name: String = row.get("schema");
+        let name: String = row.get("name");
+        let relkind: String = row.get("relkind");
+        let kind = match relkind.as_str() {
+            "r" => TableKind::Table,
+            "v" => TableKind::View,
+            _ => continue,
+        };
+        let schema_idx = *schema_indexes.entry(schema_name.clone()).or_insert_with(|| {
+            catalog.push(SchemaEntry {
+                name: schema_name.clone(),
+                tables: Vec::new(),
+            });
+            catalog.len() - 1
+        });
+        let table_idx = catalog[schema_idx].tables.len();
+        catalog[schema_idx].tables.push(TableEntry {
+            name: name.clone(),
+            kind,
+            columns: Vec::new(),
+        });
+        table_indexes.insert((schema_name, name), (schema_idx, table_idx));
+    }
+    for row in columns {
+        let schema_name: String = row.get("schema");
+        let table_name: String = row.get("table");
+        let Some(&(schema_idx, table_idx)) = table_indexes.get(&(schema_name, table_name)) else {
+            continue;
+        };
+        let column = ColumnEntry {
+            name: row.get("column"),
+            data_type: row.get("data_type"),
+            nullable: row.get("nullable"),
+            primary_key: row.get("primary_key"),
+        };
+        catalog[schema_idx].tables[table_idx].columns.push(column);
+    }
+    catalog
 }
 
 fn connect_worker_client(

@@ -4,11 +4,11 @@
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{
     Button, ButtonVariant, Dialog, Field, Select, Sidebar, SidebarHeader, SidebarRow,
-    SidebarSection, Spinner, TextField, TextInput,
+    SidebarSection, Spinner, TextField, TextInput, Tree,
 };
 
-use crate::model::ConnectionState;
-use crate::State;
+use crate::model::{CatalogState, ConnectionState};
+use crate::{SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
@@ -79,12 +79,70 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("saved-connections")
         .count(s.conns.len())
         .rows(rows);
-    let sidebar = Sidebar::new()
+
+    let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
+        let mut schema = col()
+            .key("schema-section")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(6.0)
+            .child(
+                text("Schema")
+                    .font(k.ty.ui)
+                    .color(k.c.text_muted),
+            );
+        match &s.catalog {
+            CatalogState::Loaded(_) => {
+                let tree = Tree::new(
+                    |s: &State| &s.schema_tree,
+                    |s: &mut State| &mut s.schema_tree,
+                    |node: &SchemaNode| node.label.as_str(),
+                )
+                .name("Schema")
+                .build(s, &k)
+                .grow(1.0)
+                .min_h(0.0);
+                schema = schema.child(tree);
+            }
+            CatalogState::Loading => {
+                schema = schema.child(
+                    row()
+                        .key("schema-loading")
+                        .gap(8.0)
+                        .center_y()
+                        .child(Spinner::new().essential(true).build(k))
+                        .child(
+                            text("Loading schema…")
+                                .font(k.ty.body)
+                                .color(k.c.text_muted),
+                        ),
+                );
+            }
+            CatalogState::Failed(message) => {
+                schema = schema.child(
+                    text(message.clone())
+                        .key("schema-error")
+                        .font(k.ty.body)
+                        .color(k.c.danger.fg)
+                        .wrap(),
+                );
+            }
+            CatalogState::NotLoaded => {}
+        }
+        Some(schema)
+    } else {
+        None
+    };
+
+    let mut sidebar_builder = Sidebar::new()
         .label("Saved connections")
         .header(SidebarHeader::new("Grimo").build(k))
-        .section(section)
-        .footer(footer)
-        .build(k);
+        .section(section);
+    if let Some(schema_body) = schema_body {
+        sidebar_builder = sidebar_builder.body(schema_body);
+    }
+    let sidebar = sidebar_builder.footer(footer).build(k);
 
     let status = match &s.conn {
         ConnectionState::Disconnected => text("Not connected")

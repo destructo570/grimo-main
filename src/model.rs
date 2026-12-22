@@ -280,6 +280,104 @@ pub struct ColumnEntry {
 }
 
 // ---------------------------------------------------------------------------
+// Catalog state machine
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogState {
+    NotLoaded,
+    Loading,
+    Loaded(Catalog),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CatalogEvent {
+    Load,
+    Loaded(Catalog),
+    Failed(String),
+    Clear,
+}
+
+impl CatalogState {
+    fn name(&self) -> &'static str {
+        match self {
+            CatalogState::NotLoaded => "NotLoaded",
+            CatalogState::Loading => "Loading",
+            CatalogState::Loaded(_) => "Loaded",
+            CatalogState::Failed(_) => "Failed",
+        }
+    }
+
+    pub fn step(&mut self, event: CatalogEvent) -> Effects {
+        use CatalogEvent as E;
+        let state = self.name();
+        let event_name = event.name();
+        match self {
+            CatalogState::NotLoaded => match event {
+                E::Load => {
+                    *self = CatalogState::Loading;
+                    Effects::quiet()
+                }
+                E::Clear => {
+                    *self = CatalogState::NotLoaded;
+                    Effects::quiet()
+                }
+                E::Loaded(_) | E::Failed(_) => Effects::ignored(state, event_name),
+            },
+            CatalogState::Loading => match event {
+                E::Loaded(catalog) => {
+                    *self = CatalogState::Loaded(catalog);
+                    Effects::quiet()
+                }
+                E::Failed(message) => {
+                    *self = CatalogState::Failed(message);
+                    Effects::quiet()
+                }
+                E::Clear => {
+                    *self = CatalogState::NotLoaded;
+                    Effects::quiet()
+                }
+                E::Load => Effects::ignored(state, event_name),
+            },
+            CatalogState::Loaded(_) => match event {
+                E::Load => {
+                    *self = CatalogState::Loading;
+                    Effects::quiet()
+                }
+                E::Clear => {
+                    *self = CatalogState::NotLoaded;
+                    Effects::quiet()
+                }
+                E::Loaded(_) | E::Failed(_) => Effects::ignored(state, event_name),
+            },
+            CatalogState::Failed(_) => match event {
+                E::Load => {
+                    *self = CatalogState::Loading;
+                    Effects::quiet()
+                }
+                E::Clear => {
+                    *self = CatalogState::NotLoaded;
+                    Effects::quiet()
+                }
+                E::Loaded(_) | E::Failed(_) => Effects::ignored(state, event_name),
+            },
+        }
+    }
+}
+
+impl CatalogEvent {
+    fn name(&self) -> &'static str {
+        match self {
+            CatalogEvent::Load => "Load",
+            CatalogEvent::Loaded(_) => "Loaded",
+            CatalogEvent::Failed(_) => "Failed",
+            CatalogEvent::Clear => "Clear",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cell values and query results
 // ---------------------------------------------------------------------------
 
@@ -659,6 +757,31 @@ mod tests {
         );
     }
 
+    fn sample_catalog() -> Catalog {
+        vec![SchemaEntry {
+            name: "public".into(),
+            tables: vec![TableEntry {
+                name: "users".into(),
+                kind: TableKind::Table,
+                columns: vec![ColumnEntry {
+                    name: "id".into(),
+                    data_type: "int4".into(),
+                    nullable: false,
+                    primary_key: true,
+                }],
+            }],
+        }]
+    }
+
+    fn assert_catalog_ignored(state: &mut CatalogState, event: CatalogEvent, path: &str) {
+        let before = state.clone();
+        let effects = state.step(event);
+        assert!(
+            effects.actions.is_empty() && effects.log.len() == 1 && *state == before,
+            "illegal transition should be ignored: {path}"
+        );
+    }
+
     #[test]
     fn connection_url_formats_representative_config() {
         let config = sample_config();
@@ -872,6 +995,88 @@ mod tests {
             &mut QueryState::Error("boom".into()),
             QueryEvent::Failed("again".into()),
             "Error + Failed",
+        );
+    }
+
+    #[test]
+    fn catalog_legal_transitions() {
+        let catalog = sample_catalog();
+
+        let mut state = CatalogState::NotLoaded;
+        let effects = state.step(CatalogEvent::Load);
+        assert_eq!(state, CatalogState::Loading);
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = CatalogState::Loading;
+        let effects = state.step(CatalogEvent::Loaded(catalog.clone()));
+        assert_eq!(state, CatalogState::Loaded(catalog.clone()));
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = CatalogState::Loading;
+        let effects = state.step(CatalogEvent::Failed("boom".into()));
+        assert_eq!(state, CatalogState::Failed("boom".into()));
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = CatalogState::Loaded(catalog.clone());
+        let effects = state.step(CatalogEvent::Load);
+        assert_eq!(state, CatalogState::Loading);
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = CatalogState::Failed("boom".into());
+        let effects = state.step(CatalogEvent::Load);
+        assert_eq!(state, CatalogState::Loading);
+        assert_eq!(effects, Effects::quiet());
+
+        for mut state in [
+            CatalogState::NotLoaded,
+            CatalogState::Loading,
+            CatalogState::Loaded(catalog.clone()),
+            CatalogState::Failed("boom".into()),
+        ] {
+            let effects = state.step(CatalogEvent::Clear);
+            assert_eq!(state, CatalogState::NotLoaded);
+            assert_eq!(effects, Effects::quiet());
+        }
+    }
+
+    #[test]
+    fn catalog_illegal_transitions_are_ignored() {
+        let catalog = sample_catalog();
+
+        assert_catalog_ignored(
+            &mut CatalogState::NotLoaded,
+            CatalogEvent::Loaded(catalog.clone()),
+            "NotLoaded + Loaded",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::NotLoaded,
+            CatalogEvent::Failed("nope".into()),
+            "NotLoaded + Failed",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::Loading,
+            CatalogEvent::Load,
+            "Loading + Load",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::Loaded(catalog.clone()),
+            CatalogEvent::Loaded(catalog.clone()),
+            "Loaded + Loaded",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::Loaded(catalog.clone()),
+            CatalogEvent::Failed("late".into()),
+            "Loaded + Failed",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::Failed("boom".into()),
+            CatalogEvent::Loaded(catalog),
+            "Failed + Loaded",
+        );
+        assert_catalog_ignored(
+            &mut CatalogState::Failed("boom".into()),
+            CatalogEvent::Failed("again".into()),
+            "Failed + Failed",
         );
     }
 

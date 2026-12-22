@@ -13,14 +13,36 @@ use std::time::Duration;
 use rune::{AppSpec, TextEdit, Tx};
 
 use model::{
-    Action, Auth, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo, ConnectionState, Effects,
-    SslMode,
+    Action, Auth, Catalog, CatalogEvent, CatalogState, ColumnEntry, ConnEvent, ConnId,
+    ConnectionConfig, ConnectionInfo, ConnectionState, Effects, SchemaEntry, SslMode, TableEntry,
+    TableKind,
 };
+
+pub enum AppEvent {
+    Conn(ConnEvent),
+    Catalog(CatalogEvent),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaNode {
+    pub label: String,
+    pub kind: SchemaNodeKind,
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaNodeKind {
+    Schema,
+    Table,
+    View,
+}
 
 pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("disconnected", scene_disconnected),
     ("connecting", scene_connecting),
     ("connected", scene_connected),
+    ("connected-catalog", scene_connected_catalog),
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
@@ -99,12 +121,14 @@ pub struct State {
     pub conns: Vec<ConnectionConfig>,
     pub selected: Option<ConnId>,
     pub conn: ConnectionState,
+    pub catalog: CatalogState,
+    pub schema_tree: rune_kit::TreeModel<SchemaNode>,
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
     pub store_path: PathBuf,
-    pub events_rx: Receiver<ConnEvent>,
-    pub events_tx: Sender<ConnEvent>,
+    pub events_rx: Receiver<AppEvent>,
+    pub events_tx: Sender<AppEvent>,
     pub waker: Option<rune::Waker>,
 }
 
@@ -133,6 +157,8 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         conns,
         selected,
         conn: ConnectionState::Disconnected,
+        catalog: CatalogState::NotLoaded,
+        schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
         db: None,
         dialog: None,
         next_conn_id,
@@ -179,7 +205,10 @@ fn setup(s: &mut State, waker: rune::Waker) {
 pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     while let Ok(event) = s.events_rx.try_recv() {
-        changed |= step_conn(s, event);
+        changed |= match event {
+            AppEvent::Conn(event) => step_conn(s, event),
+            AppEvent::Catalog(event) => step_catalog(s, event),
+        };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
         tx.wake_after(Duration::from_millis(50));
@@ -197,7 +226,75 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     ) {
         s.db = None;
     }
-    s.conn != before
+    let entered_connected = !matches!(before, ConnectionState::Connected(_))
+        && matches!(s.conn, ConnectionState::Connected(_));
+    let left_active = matches!(
+        before,
+        ConnectionState::Connecting | ConnectionState::Connected(_)
+    ) && !matches!(
+        s.conn,
+        ConnectionState::Connecting | ConnectionState::Connected(_)
+    );
+    let mut catalog_changed = false;
+    if entered_connected {
+        if let Some(handle) = s.db.as_ref() {
+            handle.load_catalog();
+        }
+        catalog_changed = step_catalog(s, CatalogEvent::Load);
+    } else if left_active {
+        catalog_changed = step_catalog(s, CatalogEvent::Clear);
+    }
+    s.conn != before || catalog_changed
+}
+
+fn step_catalog(s: &mut State, event: CatalogEvent) -> bool {
+    let before = s.catalog.clone();
+    let _ = s.catalog.step(event);
+    if s.catalog != before {
+        match &s.catalog {
+            CatalogState::Loaded(catalog) => {
+                s.schema_tree = build_schema_tree(catalog);
+            }
+            _ => s.schema_tree.clear(),
+        }
+    }
+    s.catalog != before
+}
+
+fn build_schema_tree(catalog: &Catalog) -> rune_kit::TreeModel<SchemaNode> {
+    let mut tree = rune_kit::TreeModel::new().key("schema-tree");
+    for schema in catalog {
+        let schema_id = format!("schema:{}", schema.name);
+        tree.insert_branch(
+            None,
+            schema_id.clone(),
+            SchemaNode {
+                label: schema.name.clone(),
+                kind: SchemaNodeKind::Schema,
+                schema: schema.name.clone(),
+                name: schema.name.clone(),
+            },
+        );
+        for table in &schema.tables {
+            let (kind, kind_name) = match table.kind {
+                TableKind::Table => (SchemaNodeKind::Table, "table"),
+                TableKind::View => (SchemaNodeKind::View, "view"),
+            };
+            let id = format!("object:{}:{}", schema.name, table.name);
+            tree.insert(
+                Some(&schema_id),
+                id,
+                SchemaNode {
+                    label: format!("{} ({})", table.name, kind_name),
+                    kind,
+                    schema: schema.name.clone(),
+                    name: table.name.clone(),
+                },
+            );
+        }
+    }
+    tree.expand_all();
+    tree
 }
 
 fn apply_effects(s: &mut State, effects: Effects) {
@@ -358,6 +455,49 @@ fn scene_connected(s: &mut State) {
             server_version: "PostgreSQL 17 test double".into(),
         });
     }
+}
+
+fn scene_connected_catalog(s: &mut State) {
+    scene_connected(s);
+    let catalog = sample_catalog();
+    s.schema_tree = build_schema_tree(&catalog);
+    s.catalog = CatalogState::Loaded(catalog);
+}
+
+fn sample_catalog() -> Catalog {
+    vec![SchemaEntry {
+        name: "public".into(),
+        tables: vec![
+            TableEntry {
+                name: "users".into(),
+                kind: TableKind::Table,
+                columns: vec![
+                    ColumnEntry {
+                        name: "id".into(),
+                        data_type: "int4".into(),
+                        nullable: false,
+                        primary_key: true,
+                    },
+                    ColumnEntry {
+                        name: "name".into(),
+                        data_type: "text".into(),
+                        nullable: true,
+                        primary_key: false,
+                    },
+                ],
+            },
+            TableEntry {
+                name: "active_users".into(),
+                kind: TableKind::View,
+                columns: vec![ColumnEntry {
+                    name: "id".into(),
+                    data_type: "int4".into(),
+                    nullable: true,
+                    primary_key: false,
+                }],
+            },
+        ],
+    }]
 }
 
 fn scene_failed(s: &mut State) {
@@ -555,9 +695,21 @@ mod tests {
     }
 
     fn click_key(rt: &mut Runtime<State>, key: &str) {
-        let (x, y) = rt
+        let mut last = rt
             .find(key)
             .unwrap_or_else(|| panic!("missing keyed element {key}"));
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            let next = rt
+                .find(key)
+                .unwrap_or_else(|| panic!("missing keyed element {key}"));
+            let stable = (next.0 - last.0).abs() < 0.01 && (next.1 - last.1).abs() < 0.01;
+            last = next;
+            if stable {
+                break;
+            }
+        }
+        let (x, y) = last;
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         for _ in 0..3 {
@@ -943,6 +1095,110 @@ mod tests {
         assert_eq!(state.next_conn_id, 2);
         assert_eq!(store::load_from(&path), Some(vec![seed_config()]));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn catalog_loads_through_worker() {
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP VIEW IF EXISTS grimo_catalog_active;
+                 DROP TABLE IF EXISTS grimo_catalog_orders;
+                 DROP TABLE IF EXISTS grimo_catalog_users;
+                 CREATE TABLE grimo_catalog_users (
+                     id BIGINT PRIMARY KEY,
+                     email TEXT NOT NULL
+                 );
+                 CREATE TABLE grimo_catalog_orders (
+                     id BIGINT PRIMARY KEY,
+                     user_id BIGINT
+                 );
+                 CREATE VIEW grimo_catalog_active AS SELECT 1 AS one;",
+            )
+            .expect("seed catalog objects");
+
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "conn-1");
+        click_key(&mut rt, "connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.catalog, CatalogState::Loaded(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live connection failed: {message}");
+            }
+            if let CatalogState::Failed(message) = &rt.state.catalog {
+                panic!("catalog load failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Loaded catalog, conn {:?}, catalog {:?}",
+                rt.state.conn,
+                rt.state.catalog
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+
+        let CatalogState::Loaded(catalog) = &rt.state.catalog else {
+            unreachable!()
+        };
+        let public = catalog
+            .iter()
+            .find(|schema| schema.name == "public")
+            .expect("public schema present");
+        let users = public
+            .tables
+            .iter()
+            .find(|table| table.name == "grimo_catalog_users")
+            .expect("users table present");
+        assert_eq!(users.kind, TableKind::Table);
+        let id = users
+            .columns
+            .iter()
+            .find(|column| column.name == "id")
+            .expect("users.id column present");
+        assert!(id.primary_key, "id must be a primary key");
+        assert!(!id.nullable, "id must be NOT NULL");
+        assert!(
+            matches!(id.data_type.as_str(), "bigint" | "int8"),
+            "unexpected id data_type: {}",
+            id.data_type
+        );
+        let email = users
+            .columns
+            .iter()
+            .find(|column| column.name == "email")
+            .expect("users.email column present");
+        assert!(!email.primary_key, "email must not be a primary key");
+        assert!(!email.nullable, "email must be NOT NULL");
+        assert_eq!(email.data_type, "text");
+        let view = public
+            .tables
+            .iter()
+            .find(|table| table.name == "grimo_catalog_active")
+            .expect("active view present");
+        assert_eq!(view.kind, TableKind::View);
+        assert!(
+            catalog.iter().all(|schema| schema.name != "pg_catalog"
+                && schema.name != "information_schema"
+                && !schema.name.starts_with("pg_toast")),
+            "system schemas must be filtered out"
+        );
+        assert!(rt.state.schema_tree.contains("schema:public"));
+        assert!(rt
+            .state
+            .schema_tree
+            .contains("object:public:grimo_catalog_users"));
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute(
+                "DROP VIEW IF EXISTS grimo_catalog_active;
+                 DROP TABLE IF EXISTS grimo_catalog_orders;
+                 DROP TABLE IF EXISTS grimo_catalog_users;",
+            )
+            .expect("cleanup catalog seed");
     }
 
     #[test]
