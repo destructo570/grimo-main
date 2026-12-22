@@ -709,6 +709,7 @@ mod tests {
             database: "grimo_test".into(),
             ssl: SslMode::Prefer,
             tunnel: None,
+            group: None,
         }
     }
 

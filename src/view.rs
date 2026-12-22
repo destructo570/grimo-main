@@ -2,6 +2,7 @@
 //! Under `rune dev`, edits to function bodies in this file patch live without restarting.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, el, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
@@ -13,8 +14,8 @@ use rune_kit::{
 use crate::export::ExportFormat;
 use crate::import;
 use crate::model::{
-    BrowsePage, BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState,
-    SqlValue,
+    BrowsePage, BrowseState, CatalogState, ConnectionConfig, ConnectionState, EditAction,
+    QueryResult, QueryState, SqlValue,
 };
 use crate::{
     CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode, State,
@@ -24,7 +25,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
     let mut layer: Vec<El> = Vec::new();
 
-    let rows = s.conns.iter().map(|config| {
+    let conn_row = |config: &ConnectionConfig| {
         let id = config.id;
         SidebarRow::new(config.name.clone())
             .subtitle(format!("{}:{}", config.host, config.port))
@@ -32,7 +33,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .on_select(move |s: &mut State, _: &mut Tx| s.selected = Some(id))
             .build(k)
             .key(format!("conn-{}", id.0))
-    });
+    };
 
     let mut footer = col().w_full().gap(6.0).child(
         Button::new("Connect")
@@ -85,11 +86,33 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .w_full(),
     );
 
-    let section = SidebarSection::new("Saved connections")
-        .key("saved-connections")
-        .count(s.conns.len())
-        .rows(rows)
-        .build(k);
+    let ungrouped: Vec<&ConnectionConfig> = s
+        .conns
+        .iter()
+        .filter(|config| config.group.is_none())
+        .collect();
+    let mut groups: BTreeMap<&str, Vec<&ConnectionConfig>> = BTreeMap::new();
+    for config in &s.conns {
+        if let Some(group) = config.group.as_deref() {
+            groups.entry(group).or_default().push(config);
+        }
+    }
+    let mut conn_sections = vec![
+        SidebarSection::new("Saved connections")
+            .key("saved-connections")
+            .count(ungrouped.len())
+            .rows(ungrouped.iter().map(|config| conn_row(config)))
+            .build(k),
+    ];
+    for (index, (group, conns)) in groups.iter().enumerate() {
+        conn_sections.push(
+            SidebarSection::new(*group)
+                .key(format!("saved-connections-group-{index}"))
+                .count(conns.len())
+                .rows(conns.iter().map(|config| conn_row(config)))
+                .build(k),
+        );
+    }
 
     let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
         let mut schema = col()
@@ -209,8 +232,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(12.0)
-        .child(section);
+        .gap(12.0);
+    for section in conn_sections {
+        sidebar_body = sidebar_body.child(section);
+    }
     if let Some(schema_body) = schema_body {
         sidebar_body = sidebar_body.child(schema_body);
     }
@@ -335,6 +360,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").name)
                     .build(k)
                     .key("draft-name"),
+            )
+            .child(
+                TextField::new("Group", &draft.group)
+                    .placeholder("Optional")
+                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").group)
+                    .build(k)
+                    .key("draft-group"),
             )
             .child(
                 TextField::new("Host", &draft.host)
@@ -909,7 +941,9 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             &mut s.current_tab_mut().expect("state has an active tab").edit
         })
         .on_change(|s: &mut State, _: &mut Tx| crate::refresh_completion(s))
-        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| crate::completion_key(s, ev))
+        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| {
+            crate::completion_key(s, ev) || crate::format_key(s, ev)
+        })
         .on_submit(|s: &mut State, _: &mut Tx| crate::run_query(s))
         .height(160.0)
         .build(k);
@@ -963,6 +997,14 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| crate::run_query(s))
                 .build(k)
                 .key("run-query"),
+        )
+        .child(
+            Button::new("Format")
+                .variant(ButtonVariant::Neutral)
+                .disabled(running)
+                .on_press(|s: &mut State| crate::format_query(s))
+                .build(k)
+                .key("format-query"),
         )
         .child(
             Button::new("Close tab")

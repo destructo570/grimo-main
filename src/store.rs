@@ -148,6 +148,7 @@ mod tests {
                 database: "app".into(),
                 ssl: SslMode::Prefer,
                 tunnel: None,
+                group: None,
             },
             ConnectionConfig {
                 id: ConnId(9),
@@ -164,6 +165,7 @@ mod tests {
                     user: "jump".into(),
                     key_path: "~/.ssh/id_ed25519".into(),
                 }),
+                group: Some("Staging".into()),
             },
         ]
     }
@@ -205,6 +207,31 @@ mod tests {
     fn missing_file_returns_none() {
         let path = temp_path("missing");
         assert_eq!(load_from(&path), None);
+    }
+
+    #[test]
+    fn old_store_file_without_group_loads() {
+        let path = temp_path("old-without-group");
+        let json = r#"[
+            {
+                "id": 1,
+                "name": "Legacy",
+                "host": "localhost",
+                "port": 5432,
+                "user": "grimo",
+                "auth": { "Password": "secret" },
+                "database": "app",
+                "ssl": "Prefer",
+                "tunnel": null
+            }
+        ]"#;
+        fs::write(&path, json).expect("write old store file");
+        let loaded = load_from(&path).expect("old store file without group should load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, ConnId(1));
+        assert_eq!(loaded[0].name, "Legacy");
+        assert_eq!(loaded[0].group, None);
+        let _ = fs::remove_file(&path);
     }
 
     fn sample_history() -> Vec<HistoryEntry> {

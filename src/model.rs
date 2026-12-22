@@ -56,6 +56,8 @@ pub struct ConnectionConfig {
     pub database: String,
     pub ssl: SslMode,
     pub tunnel: Option<Tunnel>,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -874,6 +876,7 @@ mod tests {
             database: "grimo_test".into(),
             ssl: SslMode::Prefer,
             tunnel: None,
+            group: None,
         }
     }
 

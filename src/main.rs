@@ -2,6 +2,7 @@
 
 mod exec;
 mod export;
+mod format;
 mod import;
 mod model;
 mod store;
@@ -12,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
+use rune::{AppSpec, Key, KeyEvent, Mods, TextEdit, Tx};
 
 use export::ExportFormat;
 use store::{HistoryEntry, SavedQuery};
@@ -66,6 +67,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("history", scene_history),
     ("saved", scene_saved),
     ("import", scene_import),
+    ("grouped", scene_grouped),
 ];
 
 pub struct ConnectionDraft {
@@ -76,6 +78,7 @@ pub struct ConnectionDraft {
     pub user: TextEdit,
     pub password: TextEdit,
     pub database: TextEdit,
+    pub group: TextEdit,
     pub ssl: SslMode,
     pub ssl_open: bool,
 }
@@ -90,6 +93,7 @@ impl ConnectionDraft {
             user: TextEdit::default(),
             password: TextEdit::default(),
             database: TextEdit::default(),
+            group: TextEdit::default(),
             ssl: SslMode::Prefer,
             ssl_open: false,
         }
@@ -105,6 +109,7 @@ impl ConnectionDraft {
             user: TextEdit::new(config.user.clone()),
             password: TextEdit::new(password.clone()),
             database: TextEdit::new(config.database.clone()),
+            group: TextEdit::new(config.group.clone().unwrap_or_default()),
             ssl: config.ssl,
             ssl_open: false,
         }
@@ -122,6 +127,7 @@ impl ConnectionDraft {
     }
 
     fn to_config(&self, id: ConnId, port: u16) -> ConnectionConfig {
+        let group = self.group.text.trim();
         ConnectionConfig {
             id,
             name: self.name.text.clone(),
@@ -132,6 +138,11 @@ impl ConnectionDraft {
             database: self.database.text.clone(),
             ssl: self.ssl,
             tunnel: None,
+            group: if group.is_empty() {
+                None
+            } else {
+                Some(group.to_string())
+            },
         }
     }
 }
@@ -401,6 +412,7 @@ fn seed_config() -> ConnectionConfig {
         database: "grimo_test".into(),
         ssl: SslMode::Prefer,
         tunnel: None,
+        group: None,
     }
 }
 
@@ -591,6 +603,27 @@ pub fn run_query(s: &mut State) {
     let id = tab.id;
     let sql = tab.edit.text.clone();
     step_query(s, id, QueryEvent::Run(sql));
+}
+
+pub fn format_query(s: &mut State) {
+    let Some(tab) = s.current_tab_mut() else {
+        return;
+    };
+    if matches!(tab.query, QueryState::Running(_)) {
+        return;
+    }
+    tab.edit = TextEdit::new(format::format_sql(&tab.edit.text));
+    tab.completion = CompletionState::Hidden;
+}
+
+pub fn format_key(s: &mut State, ev: &KeyEvent) -> bool {
+    if matches!(&ev.key, Key::Command('f') | Key::Command('F'))
+        && ev.mods == (Mods::CMD | Mods::SHIFT)
+    {
+        format_query(s);
+        return true;
+    }
+    false
 }
 
 pub fn select_tab(s: &mut State, id: u64) {
@@ -2363,6 +2396,23 @@ fn scene_saved(s: &mut State) {
     s.next_saved_id = 3;
 }
 
+fn scene_grouped(s: &mut State) {
+    scene_connected_catalog(s);
+    s.conns.push(ConnectionConfig {
+        id: ConnId(2),
+        name: "Staging replica".into(),
+        host: "db.staging".into(),
+        port: 5432,
+        user: "staging".into(),
+        auth: Auth::Password("staging-secret".into()),
+        database: "staging_db".into(),
+        ssl: SslMode::Prefer,
+        tunnel: None,
+        group: Some("Staging".into()),
+    });
+    s.next_conn_id = 3;
+}
+
 fn scene_import(s: &mut State) {
     scene_connected_catalog(s);
     let payload: Vec<Vec<Option<String>>> = vec![
@@ -3111,6 +3161,7 @@ mod tests {
                 database: "db1".into(),
                 ssl: SslMode::Disable,
                 tunnel: None,
+                group: None,
             },
             ConnectionConfig {
                 id: ConnId(7),
@@ -3122,6 +3173,7 @@ mod tests {
                 database: "db2".into(),
                 ssl: SslMode::Require,
                 tunnel: None,
+                group: None,
             },
         ];
         store::save_to(&path, &conns).expect("write store file");
@@ -4964,7 +5016,97 @@ mod tests {
     }
 
     #[test]
+    fn format_button_pretty_prints_active_editor() {
+        let mut state = State::default();
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+        let messy = "  select   id,name   from users  where name = 'a;b' -- don't; break  and active = true ; ";
+        let expected = format::format_sql(messy);
+        type_into(&mut rt, "query-editor", messy);
+        click_key(&mut rt, "format-query");
+        assert_eq!(
+            rt.state.current_tab().expect("active tab").edit.text,
+            expected
+        );
+        assert!(rt.state.history.is_empty());
+    }
+
+    #[test]
+    fn format_shortcut_pretty_prints_active_editor() {
+        let mut state = State::default();
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+        let messy = "select   id,name from users where id = 1;";
+        let expected = format::format_sql(messy);
+        type_into(&mut rt, "query-editor", messy);
+        rt.update(|_, tx| tx.focus("query-editor", false));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Command('f'),
+            mods: Mods::CMD | Mods::SHIFT,
+        });
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.current_tab().expect("active tab").edit.text,
+            expected
+        );
+    }
+
+    #[test]
+    fn groups_persist_and_render() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "new-connection");
+        fill_new_connection(
+            &mut rt,
+            "Staging replica",
+            "db.staging",
+            "5432",
+            "staging",
+            "secret",
+            "staging_db",
+        );
+        type_into(&mut rt, "draft-group", "Staging");
+        click_key(&mut rt, "dialog-save");
+
+        click_key(&mut rt, "new-connection");
+        fill_new_connection(
+            &mut rt,
+            "Scratch local",
+            "localhost",
+            "5433",
+            "grimo",
+            "secret",
+            "scratch_db",
+        );
+        click_key(&mut rt, "dialog-save");
+
+        let loaded = store::load_from(&rt.state.store_path).expect("store file written");
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(loaded[0].id, ConnId(1));
+        assert_eq!(loaded[0].group, None);
+        assert_eq!(loaded[1].id, ConnId(2));
+        assert_eq!(loaded[1].name, "Staging replica");
+        assert_eq!(loaded[1].group.as_deref(), Some("Staging"));
+        assert_eq!(loaded[2].id, ConnId(3));
+        assert_eq!(loaded[2].name, "Scratch local");
+        assert_eq!(loaded[2].group, None);
+
+        assert!(rt.find("saved-connections").is_some());
+        assert!(
+            rt.find("saved-connections-group-0").is_some(),
+            "group section should render"
+        );
+        for id in [1, 2, 3] {
+            assert!(
+                rt.find(&format!("conn-{id}")).is_some(),
+                "missing conn-{id}"
+            );
+        }
+    }
+
+    #[test]
     fn accessibility_audit_passes_in_every_scene() {
+        assert!(SCENES.iter().any(|(name, _)| *name == "grouped"));
         assert!(SCENES.iter().any(|(name, _)| *name == "import"));
         assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));
         assert!(SCENES.iter().any(|(name, _)| *name == "export-dialog"));
