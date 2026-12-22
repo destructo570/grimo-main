@@ -3,7 +3,7 @@
 
 use std::borrow::Cow;
 
-use rune::{Cx, El, Tx, col, row, text};
+use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
     Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
@@ -11,7 +11,7 @@ use rune_kit::{
 };
 
 use crate::model::{BrowseState, CatalogState, ConnectionState, QueryResult, QueryState, SqlValue};
-use crate::{SchemaNode, State};
+use crate::{CompletionState, SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
@@ -229,7 +229,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .child(status);
 
     let main_pane = if matches!(s.conn, ConnectionState::Connected(_)) {
-        query_pane(s, k)
+        query_pane(s, k, &mut layer)
     } else {
         status_pane
     };
@@ -377,7 +377,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(body, layer)
 }
 
-fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
+fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let tab = s.current_tab().expect("state has an active tab");
     let running = matches!(tab.query, QueryState::Running(_));
     let active_id = tab.id.to_string();
@@ -411,9 +411,48 @@ fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
         .on_edit(|s: &mut State| {
             &mut s.current_tab_mut().expect("state has an active tab").edit
         })
+        .on_change(|s: &mut State, _: &mut Tx| crate::refresh_completion(s))
+        .on_key(|s: &mut State, ev: &KeyEvent, _: &mut Tx| crate::completion_key(s, ev))
         .on_submit(|s: &mut State, _: &mut Tx| crate::run_query(s))
         .height(160.0)
         .build(k);
+
+    if let CompletionState::Open {
+        items,
+        selected,
+        ..
+    } = &tab.completion
+    {
+        let mut popup = col()
+            .key("autocomplete-popup")
+            .role("listbox")
+            .label("Suggestions")
+            .w(320.0)
+            .px(4.0)
+            .py(4.0)
+            .gap(2.0)
+            .fill(k.c.surface_raised)
+            .border(1.0, k.c.border_muted)
+            .radius(k.radius.md)
+            .anchored("query-editor", Side::Bottom, Align::Start, 4.0);
+        for (index, item) in items.iter().enumerate() {
+            let value = item.clone();
+            let variant = if index == *selected {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Neutral
+            };
+            popup = popup.child(
+                Button::new(item.clone())
+                    .variant(variant)
+                    .on_press(move |s: &mut State| crate::accept_completion(s, &value))
+                    .build(k)
+                    .key(format!("autocomplete-option-{item}"))
+                    .w_full(),
+            );
+        }
+        layer.push(popup);
+    }
 
     let mut toolbar = row()
         .key("query-toolbar")

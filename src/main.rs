@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use rune::{AppSpec, TextEdit, Tx};
+use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx};
 
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
@@ -49,6 +49,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("browsing", scene_browsing),
     ("query-results", scene_query_results),
     ("tabs", scene_tabs),
+    ("autocomplete", scene_autocomplete),
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
@@ -123,11 +124,23 @@ impl ConnectionDraft {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionState {
+    Hidden,
+    Open {
+        items: Vec<String>,
+        selected: usize,
+        token_start: usize,
+        token_end: usize,
+    },
+}
+
 pub struct QueryTab {
     pub id: u64,
     pub title: String,
     pub edit: TextEdit,
     pub query: QueryState,
+    pub completion: CompletionState,
     pub results_table: rune_kit::TableState,
 }
 
@@ -138,6 +151,7 @@ impl QueryTab {
             title: format!("Query {id}"),
             edit: TextEdit::default(),
             query: QueryState::Idle,
+            completion: CompletionState::Hidden,
             results_table: new_results_table(id),
         }
     }
@@ -331,6 +345,7 @@ fn clear_query_tabs(s: &mut State) -> bool {
         changed |= step_query(s, id, QueryEvent::Clear);
         if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == id) {
             tab.results_table = new_results_table(id);
+            tab.completion = CompletionState::Hidden;
         }
     }
     changed
@@ -350,7 +365,263 @@ pub fn run_query(s: &mut State) {
 
 pub fn select_tab(s: &mut State, id: u64) {
     if s.tabs.iter().any(|tab| tab.id == id) {
+        if s.active_tab != Some(id) {
+            dismiss_completion(s);
+        }
         s.active_tab = Some(id);
+    }
+}
+
+const SQL_KEYWORDS: &[&str] = &[
+    "ALTER", "AND", "AS", "BY", "CREATE", "DEFAULT", "DELETE", "DISTINCT", "DROP", "FROM",
+    "GROUP", "HAVING", "INNER", "INSERT", "INTO", "JOIN", "KEY", "LEFT", "LIMIT", "NOT",
+    "NULL", "OFFSET", "ON", "OR", "ORDER", "PRIMARY", "RETURNING", "SELECT", "SET", "TABLE",
+    "UNION", "UPDATE", "VALUES", "VIEW", "WHERE", "WITH",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn ident_start(text: &str, end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut start = end.min(bytes.len());
+    while start > 0 && is_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    start
+}
+
+fn schema_tables(catalog: &Catalog, qualifier: &str) -> Option<Vec<String>> {
+    catalog
+        .iter()
+        .find(|schema| schema.name.eq_ignore_ascii_case(qualifier))
+        .map(|schema| {
+            schema
+                .tables
+                .iter()
+                .map(|table| table.name.clone())
+                .collect()
+        })
+}
+
+fn table_columns(catalog: &Catalog, qualifier: &str) -> Vec<String> {
+    let mut columns = Vec::new();
+    for schema in catalog {
+        for table in &schema.tables {
+            if table.name.eq_ignore_ascii_case(qualifier) {
+                columns.extend(table.columns.iter().map(|column| column.name.clone()));
+            }
+        }
+    }
+    columns
+}
+
+fn last_mentioned_table<'a>(
+    catalog: &'a Catalog,
+    before: &str,
+) -> Option<(String, &'a TableEntry)> {
+    let bytes = before.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &before[start..i];
+            for schema in catalog {
+                for table in &schema.tables {
+                    if table.name.eq_ignore_ascii_case(word) {
+                        last = Some((table.name.clone(), table));
+                    }
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    last
+}
+
+fn rank_candidates(candidates: impl IntoIterator<Item = String>, token: &str) -> Vec<String> {
+    let needle = token.to_ascii_lowercase();
+    let mut seen: Vec<String> = Vec::new();
+    let mut scored: Vec<(u8, String, String)> = Vec::new();
+    for candidate in candidates {
+        if seen.iter().any(|existing| existing == &candidate) {
+            continue;
+        }
+        seen.push(candidate.clone());
+        let lower = candidate.to_ascii_lowercase();
+        if !needle.is_empty() && lower == needle {
+            continue;
+        }
+        let rank = if lower.starts_with(&needle) {
+            0
+        } else if lower.contains(&needle) {
+            1
+        } else {
+            continue;
+        };
+        scored.push((rank, lower, candidate));
+    }
+    scored.sort_by(|a, b| (a.0, &a.1, &a.2).cmp(&(b.0, &b.1, &b.2)));
+    scored
+        .into_iter()
+        .take(12)
+        .map(|(_, _, candidate)| candidate)
+        .collect()
+}
+
+fn suggestions_for(
+    catalog: Option<&Catalog>,
+    text: &str,
+    caret: usize,
+) -> Option<(Vec<String>, usize, usize)> {
+    let caret = caret.min(text.len());
+    let word_start = ident_start(text, caret);
+    let token = &text[word_start..caret];
+    let dotted = word_start > 0 && text.as_bytes()[word_start - 1] == b'.';
+    if dotted {
+        let dot = word_start - 1;
+        let qualifier = &text[ident_start(text, dot)..dot];
+        let mut candidates = Vec::new();
+        if let Some(catalog) = catalog {
+            if let Some(tables) = schema_tables(catalog, qualifier) {
+                candidates.extend(tables);
+            } else {
+                candidates.extend(table_columns(catalog, qualifier));
+            }
+        }
+        let items = rank_candidates(candidates, token);
+        if items.is_empty() {
+            return None;
+        }
+        Some((items, word_start, caret))
+    } else {
+        if token.chars().count() < 2 {
+            return None;
+        }
+        let mut candidates: Vec<String> = SQL_KEYWORDS
+            .iter()
+            .map(|keyword| keyword.to_string())
+            .collect();
+        if let Some(catalog) = catalog {
+            for schema in catalog {
+                candidates.push(schema.name.clone());
+                for table in &schema.tables {
+                    candidates.push(table.name.clone());
+                    candidates.push(format!("{}.{}", schema.name, table.name));
+                }
+            }
+            if let Some((table_name, table)) =
+                last_mentioned_table(catalog, &text[..word_start])
+            {
+                for column in &table.columns {
+                    candidates.push(column.name.clone());
+                    candidates.push(format!("{table_name}.{}", column.name));
+                }
+            }
+        }
+        let items = rank_candidates(candidates, token);
+        if items.is_empty() {
+            return None;
+        }
+        Some((items, word_start, caret))
+    }
+}
+
+pub fn refresh_completion(s: &mut State) {
+    let next = {
+        let Some(tab) = s.current_tab() else {
+            return;
+        };
+        let catalog = match &s.catalog {
+            CatalogState::Loaded(catalog) => Some(catalog),
+            _ => None,
+        };
+        match suggestions_for(catalog, &tab.edit.text, tab.edit.focus) {
+            Some((items, token_start, token_end)) => CompletionState::Open {
+                items,
+                selected: 0,
+                token_start,
+                token_end,
+            },
+            None => CompletionState::Hidden,
+        }
+    };
+    if let Some(tab) = s.current_tab_mut() {
+        tab.completion = next;
+    }
+}
+
+pub fn dismiss_completion(s: &mut State) {
+    if let Some(tab) = s.current_tab_mut() {
+        tab.completion = CompletionState::Hidden;
+    }
+}
+
+pub fn set_completion_index(s: &mut State, index: usize) {
+    if let Some(tab) = s.current_tab_mut()
+        && let CompletionState::Open { items, selected, .. } = &mut tab.completion
+        && index < items.len()
+    {
+        *selected = index;
+    }
+}
+
+pub fn accept_completion(s: &mut State, choice: &str) {
+    let Some(tab) = s.current_tab_mut() else {
+        return;
+    };
+    let (token_start, token_end) = match &tab.completion {
+        CompletionState::Open {
+            token_start,
+            token_end,
+            ..
+        } => (*token_start, *token_end),
+        CompletionState::Hidden => return,
+    };
+    tab.edit.set_selection(token_start, token_end);
+    tab.edit.insert(choice);
+    tab.edit.set_caret(token_start + choice.len());
+    tab.completion = CompletionState::Hidden;
+}
+
+pub fn completion_key(s: &mut State, ev: &KeyEvent) -> bool {
+    let selected = match s.current_tab().map(|tab| &tab.completion) {
+        Some(CompletionState::Open { items, selected, .. }) => (*selected, items.len()),
+        _ => return false,
+    };
+    let (selected, len) = selected;
+    match &ev.key {
+        Key::Up => {
+            set_completion_index(s, if selected == 0 { len - 1 } else { selected - 1 });
+            true
+        }
+        Key::Down => {
+            set_completion_index(s, (selected + 1) % len);
+            true
+        }
+        Key::Enter | Key::Tab => {
+            let choice = match s.current_tab().map(|tab| &tab.completion) {
+                Some(CompletionState::Open { items, selected, .. }) => {
+                    items.get(*selected).cloned()
+                }
+                _ => None,
+            };
+            if let Some(choice) = choice {
+                accept_completion(s, &choice);
+            }
+            true
+        }
+        Key::Escape => {
+            dismiss_completion(s);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -794,6 +1065,13 @@ fn scene_tabs(s: &mut State) {
     ));
 }
 
+fn scene_autocomplete(s: &mut State) {
+    scene_connected_catalog(s);
+    let tab = s.current_tab_mut().expect("state starts with one tab");
+    tab.edit = TextEdit::new("SELECT * FROM public.us");
+    refresh_completion(s);
+}
+
 fn scene_failed(s: &mut State) {
     s.selected = Some(ConnId(1));
     s.conn = ConnectionState::Failed("connection refused: localhost:5434".into());
@@ -1060,6 +1338,26 @@ mod tests {
                 Instant::now() < deadline,
                 "timed out waiting for Connected, still {:?}",
                 rt.state.conn
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn wait_catalog_loaded(rt: &mut Runtime<State>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.catalog, CatalogState::Loaded(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live connection failed: {message}");
+            }
+            if let CatalogState::Failed(message) = &rt.state.catalog {
+                panic!("catalog load failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Loaded catalog, conn {:?}, catalog {:?}",
+                rt.state.conn,
+                rt.state.catalog
             );
             std::thread::sleep(Duration::from_millis(10));
             rt.frame(1.0 / 60.0);
@@ -1960,10 +2258,176 @@ mod tests {
         }
     }
 
+    static AUTOCOMPLETE_DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn seed_autocomplete_tables(client: &mut Client) {
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_ac_orders;
+                 DROP TABLE IF EXISTS grimo_ac_users;
+                 CREATE TABLE grimo_ac_users (
+                     id BIGINT PRIMARY KEY,
+                     email TEXT NOT NULL
+                 );
+                 CREATE TABLE grimo_ac_orders (
+                     id BIGINT PRIMARY KEY,
+                     user_id BIGINT
+                 );",
+            )
+            .expect("seed autocomplete tables");
+    }
+
+    fn cleanup_autocomplete_tables(client: &mut Client) {
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_ac_orders;
+                 DROP TABLE IF EXISTS grimo_ac_users;",
+            )
+            .expect("cleanup autocomplete tables");
+    }
+
+    fn completion_items(rt: &Runtime<State>) -> Vec<String> {
+        match &rt.state.current_tab().expect("active tab").completion {
+            CompletionState::Open { items, .. } => items.clone(),
+            CompletionState::Hidden => panic!("expected completion open"),
+        }
+    }
+
+    fn press_key(rt: &mut Runtime<State>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        rt.frame(0.0);
+    }
+
+    #[test]
+    fn autocomplete_suggests_live_tables_and_accepts() {
+        let _guard = AUTOCOMPLETE_DB_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        seed_autocomplete_tables(&mut client);
+
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        wait_catalog_loaded(&mut rt);
+
+        type_into(&mut rt, "query-editor", "SELECT * FROM grimo_ac_");
+        rt.frame(1.0 / 60.0);
+        let items = completion_items(&rt);
+        assert!(
+            items.iter().any(|item| item == "grimo_ac_orders"),
+            "expected grimo_ac_orders in {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item == "grimo_ac_users"),
+            "expected grimo_ac_users in {items:?}"
+        );
+
+        click_key(&mut rt, "autocomplete-option-grimo_ac_orders");
+        let tab = rt.state.current_tab().expect("active tab");
+        assert_eq!(tab.edit.text, "SELECT * FROM grimo_ac_orders");
+        assert_eq!(tab.completion, CompletionState::Hidden);
+
+        replace_into(&mut rt, "query-editor", "SELECT * FROM grimo_ac_");
+        rt.frame(1.0 / 60.0);
+        let items = completion_items(&rt);
+        assert_eq!(items.first().map(String::as_str), Some("grimo_ac_orders"));
+        press_key(&mut rt, Key::Down);
+        press_key(&mut rt, Key::Enter);
+        let tab = rt.state.current_tab().expect("active tab");
+        assert_eq!(tab.edit.text, "SELECT * FROM grimo_ac_users");
+        assert_eq!(tab.completion, CompletionState::Hidden);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        cleanup_autocomplete_tables(&mut client);
+    }
+
+    #[test]
+    fn autocomplete_suggests_live_columns_and_bare_columns() {
+        let _guard = AUTOCOMPLETE_DB_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut client = connect_test_db();
+        seed_autocomplete_tables(&mut client);
+
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        wait_catalog_loaded(&mut rt);
+
+        type_into(&mut rt, "query-editor", "SELECT grimo_ac_users.");
+        rt.frame(1.0 / 60.0);
+        let items = completion_items(&rt);
+        assert!(
+            items.iter().any(|item| item == "id"),
+            "expected id in {items:?}"
+        );
+        assert!(
+            items.iter().any(|item| item == "email"),
+            "expected email in {items:?}"
+        );
+
+        replace_into(
+            &mut rt,
+            "query-editor",
+            "SELECT * FROM grimo_ac_users WHERE em",
+        );
+        rt.frame(1.0 / 60.0);
+        let items = completion_items(&rt);
+        assert_eq!(items.first().map(String::as_str), Some("email"));
+        assert!(
+            items.iter().any(|item| item == "email"),
+            "expected email in {items:?}"
+        );
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        cleanup_autocomplete_tables(&mut client);
+    }
+
+    #[test]
+    fn autocomplete_offers_keywords() {
+        let mut state = State::default();
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+        type_into(&mut rt, "query-editor", "SEL");
+        rt.frame(1.0 / 60.0);
+        let items = completion_items(&rt);
+        assert!(
+            items.iter().any(|item| item == "SELECT"),
+            "expected SELECT in {items:?}"
+        );
+    }
+
+    #[test]
+    fn autocomplete_dismiss_keeps_typing() {
+        let mut state = State::default();
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+        type_into(&mut rt, "query-editor", "SEL");
+        rt.frame(1.0 / 60.0);
+        assert!(completion_items(&rt).iter().any(|item| item == "SELECT"));
+
+        press_key(&mut rt, Key::Escape);
+        assert_eq!(
+            rt.state.current_tab().expect("active tab").completion,
+            CompletionState::Hidden
+        );
+        type_into(&mut rt, "query-editor", "ECT");
+        let tab = rt.state.current_tab().expect("active tab");
+        assert_eq!(tab.edit.text, "SELECT");
+        assert_eq!(tab.completion, CompletionState::Hidden);
+    }
+
     #[test]
     fn accessibility_audit_passes_in_every_scene() {
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
         assert!(SCENES.iter().any(|(name, _)| *name == "tabs"));
+        assert!(SCENES.iter().any(|(name, _)| *name == "autocomplete"));
         for (name, apply) in SCENES {
             let mut state = State::default();
             apply(&mut state);
