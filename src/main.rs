@@ -15,14 +15,15 @@ use rune::{AppSpec, TextEdit, Tx};
 use model::{
     Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
     CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
-    ConnectionState, Effects, QueryResult, ResultColumn, SchemaEntry, SqlValue, SslMode,
-    TableEntry, TableKind,
+    ConnectionState, Effects, QueryEvent, QueryResult, QueryState, ResultColumn, SchemaEntry,
+    SqlValue, SslMode, TableEntry, TableKind,
 };
 
 pub enum AppEvent {
     Conn(ConnEvent),
     Catalog(CatalogEvent),
     Browse(BrowseEvent),
+    Query(QueryEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("connected", scene_connected),
     ("connected-catalog", scene_connected_catalog),
     ("browsing", scene_browsing),
+    ("query-results", scene_query_results),
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
@@ -128,6 +130,9 @@ pub struct State {
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
     pub browse: BrowseState,
     pub browse_table: rune_kit::TableState,
+    pub query: QueryState,
+    pub query_edit: TextEdit,
+    pub results_table: rune_kit::TableState,
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
@@ -166,6 +171,9 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
         browse: BrowseState::Hidden,
         browse_table: rune_kit::TableState::new().key("browse-table"),
+        query: QueryState::Idle,
+        query_edit: TextEdit::default(),
+        results_table: new_results_table(),
         db: None,
         dialog: None,
         next_conn_id,
@@ -216,6 +224,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             AppEvent::Conn(event) => step_conn(s, event),
             AppEvent::Catalog(event) => step_catalog(s, event),
             AppEvent::Browse(event) => step_browse(s, event),
+            AppEvent::Query(event) => step_query(s, event),
         };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
@@ -245,6 +254,7 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     );
     let mut catalog_changed = false;
     let mut browse_changed = false;
+    let mut query_changed = false;
     if entered_connected {
         if let Some(handle) = s.db.as_ref() {
             handle.load_catalog();
@@ -253,8 +263,34 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     } else if left_active {
         catalog_changed = step_catalog(s, CatalogEvent::Clear);
         browse_changed = step_browse(s, BrowseEvent::Close);
+        query_changed = step_query(s, QueryEvent::Clear);
+        s.results_table = new_results_table();
     }
-    s.conn != before || catalog_changed || browse_changed
+    s.conn != before || catalog_changed || browse_changed || query_changed
+}
+
+fn new_results_table() -> rune_kit::TableState {
+    rune_kit::TableState::new().key("results-table")
+}
+
+fn step_query(s: &mut State, event: QueryEvent) -> bool {
+    let before = s.query.clone();
+    let effects = s.query.step(event);
+    if s.query != before {
+        if matches!(s.query, QueryState::Results(_) | QueryState::Idle) {
+            s.results_table = new_results_table();
+        }
+        apply_effects(s, effects);
+    }
+    s.query != before
+}
+
+pub fn run_query(s: &mut State) {
+    if !matches!(s.conn, ConnectionState::Connected(_)) {
+        return;
+    }
+    let sql = s.query_edit.text.clone();
+    step_query(s, QueryEvent::Run(sql));
 }
 
 pub const PAGE_SIZE: u64 = 20;
@@ -280,7 +316,11 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
         else {
             return;
         };
-        let columns: Vec<String> = table.columns.iter().map(|column| column.name.clone()).collect();
+        let columns: Vec<String> = table
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
         let order_by = table
             .columns
             .iter()
@@ -288,6 +328,7 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
             .map(|column| column.name.clone());
         (columns, order_by)
     };
+    let _ = step_query(s, QueryEvent::Clear);
     if !step_browse(s, BrowseEvent::Open(target.clone(), offset)) {
         return;
     }
@@ -383,7 +424,11 @@ fn apply_effects(s: &mut State, effects: Effects) {
                     handle.shutdown();
                 }
             }
-            Action::Execute(_) => {}
+            Action::Execute(sql) => {
+                if let Some(handle) = s.db.as_ref() {
+                    handle.execute(sql);
+                }
+            }
         }
     }
 }
@@ -604,6 +649,30 @@ fn scene_browsing(s: &mut State) {
     );
 }
 
+fn scene_query_results(s: &mut State) {
+    scene_connected(s);
+    s.query_edit = TextEdit::new("SELECT id, name FROM users ORDER BY id");
+    s.query = QueryState::Results(QueryResult::from_parts(
+        vec![
+            ResultColumn {
+                name: "id".into(),
+                type_name: "int4".into(),
+            },
+            ResultColumn {
+                name: "name".into(),
+                type_name: "text".into(),
+            },
+        ],
+        vec![
+            vec![SqlValue::Int(1), SqlValue::Text("ada".into())],
+            vec![SqlValue::Int(2), SqlValue::Text("grace".into())],
+            vec![SqlValue::Int(3), SqlValue::Text("linus".into())],
+        ],
+        3,
+        12.3,
+    ));
+}
+
 fn scene_failed(s: &mut State) {
     s.selected = Some(ConnId(1));
     s.conn = ConnectionState::Failed("connection refused: localhost:5434".into());
@@ -677,10 +746,7 @@ mod tests {
             .expect("insert row 2");
 
         let rows = client
-            .query(
-                "SELECT id, name FROM grimo_phase0_scratch ORDER BY id",
-                &[],
-            )
+            .query("SELECT id, name FROM grimo_phase0_scratch ORDER BY id", &[])
             .expect("select rows back");
         let got: Vec<(i64, String)> = rows
             .iter()
@@ -822,7 +888,10 @@ mod tests {
     }
 
     fn test_runtime(state: State) -> Runtime<State> {
-        let env = Env { system_dark: true, scale: 2.0 };
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
         let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
@@ -858,9 +927,47 @@ mod tests {
         }
     }
 
+    fn connect_live(rt: &mut Runtime<State>) {
+        click_key(rt, "conn-1");
+        click_key(rt, "connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.conn, ConnectionState::Connected(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live connection failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Connected, still {:?}",
+                rt.state.conn
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn wait_query_settled(rt: &mut Runtime<State>) -> QueryState {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match &rt.state.query {
+                QueryState::Results(_) | QueryState::Error(_) => return rt.state.query.clone(),
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for query, state {:?}",
+                rt.state.query
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
     #[test]
     fn connect_reaches_real_postgres() {
-        let env = Env { system_dark: true, scale: 2.0 };
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
         let mut rt = Runtime::new(State::default(), view::view, (1100.0, 700.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
@@ -901,7 +1008,10 @@ mod tests {
         unreachable.port = 5434;
         state.conns.push(unreachable);
 
-        let env = Env { system_dark: true, scale: 2.0 };
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
         let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
@@ -921,7 +1031,10 @@ mod tests {
             unreachable!()
         };
         assert!(!message.is_empty(), "failure should carry a message");
-        assert!(!message.contains("grimo-test"), "credentials leaked: {message}");
+        assert!(
+            !message.contains("grimo-test"),
+            "credentials leaked: {message}"
+        );
     }
 
     #[test]
@@ -942,11 +1055,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             rt.frame(1.0 / 60.0);
         }
-        assert!(rt.state.db.is_some(), "worker handle should exist while Connected");
+        assert!(
+            rt.state.db.is_some(),
+            "worker handle should exist while Connected"
+        );
 
         click_key(&mut rt, "disconnect");
         assert_eq!(rt.state.conn, ConnectionState::Disconnected);
-        assert!(rt.state.db.is_none(), "disconnect should clear the worker handle");
+        assert!(
+            rt.state.db.is_none(),
+            "disconnect should clear the worker handle"
+        );
 
         click_key(&mut rt, "connect");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -962,7 +1081,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             rt.frame(1.0 / 60.0);
         }
-        assert!(rt.state.db.is_some(), "reconnect should install a fresh worker handle");
+        assert!(
+            rt.state.db.is_some(),
+            "reconnect should install a fresh worker handle"
+        );
     }
 
     fn fill_new_connection(
@@ -1011,7 +1133,10 @@ mod tests {
         assert_eq!(saved.auth, Auth::Password("s3cret".into()));
         assert_eq!(saved.database, "staging_db");
         assert_eq!(saved.ssl, SslMode::Prefer);
-        assert!(rt.find("conn-2").is_some(), "sidebar should gain row conn-2");
+        assert!(
+            rt.find("conn-2").is_some(),
+            "sidebar should gain row conn-2"
+        );
     }
 
     #[test]
@@ -1048,7 +1173,10 @@ mod tests {
         let before = rt.state.conns.len();
         click_key(&mut rt, "new-connection");
         click_key(&mut rt, "dialog-save");
-        assert!(rt.state.dialog.is_some(), "invalid save must keep dialog open");
+        assert!(
+            rt.state.dialog.is_some(),
+            "invalid save must keep dialog open"
+        );
         assert_eq!(rt.state.conns.len(), before);
     }
 
@@ -1288,10 +1416,11 @@ mod tests {
             "system schemas must be filtered out"
         );
         assert!(rt.state.schema_tree.contains("schema:public"));
-        assert!(rt
-            .state
-            .schema_tree
-            .contains("object:public:grimo_catalog_users"));
+        assert!(
+            rt.state
+                .schema_tree
+                .contains("object:public:grimo_catalog_users")
+        );
 
         if let Some(handle) = rt.state.db.take() {
             handle.shutdown();
@@ -1448,11 +1577,162 @@ mod tests {
     }
 
     #[test]
+    fn live_query_runs_from_editor_into_results_grid() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        type_into(&mut rt, "query-editor", "SELECT 1 AS one, 'alpha' AS t");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected query results, got {:?}", rt.state.query);
+        };
+        assert_eq!(result.columns.len(), 2);
+        assert_eq!(result.columns[0].name, "one");
+        assert_eq!(result.columns[1].name, "t");
+        assert_eq!(
+            result.rows,
+            vec![vec![SqlValue::Int(1), SqlValue::Text("alpha".into())]]
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("results-table").is_some(),
+            "results grid should mount"
+        );
+        assert!(
+            rt.find("query-time").is_some(),
+            "execution time should show"
+        );
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn live_query_zero_row_select_keeps_column_metadata() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        type_into(&mut rt, "query-editor", "SELECT 1 AS one WHERE false");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected query results, got {:?}", rt.state.query);
+        };
+        assert_eq!(
+            result.columns,
+            vec![ResultColumn {
+                name: "one".into(),
+                type_name: "int4".into(),
+            }]
+        );
+        assert!(result.rows.is_empty(), "query should return no rows");
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn live_query_failure_reports_error_and_worker_keeps_serving() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        type_into(&mut rt, "query-editor", "SELECT nosuchcolumn");
+        click_key(&mut rt, "run-query");
+        let QueryState::Error(message) = wait_query_settled(&mut rt) else {
+            panic!("expected query error, got {:?}", rt.state.query);
+        };
+        assert!(
+            message.contains("nosuchcolumn"),
+            "error should keep server context: {message}"
+        );
+        assert!(
+            !message.contains("grimo-test"),
+            "credentials leaked: {message}"
+        );
+        assert!(matches!(rt.state.conn, ConnectionState::Connected(_)));
+        assert!(
+            rt.state.db.is_some(),
+            "worker should stay alive after error"
+        );
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("query-error").is_some(), "error should render");
+
+        replace_into(&mut rt, "query-editor", "SELECT 7 AS answer");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!(
+                "expected query results after error, got {:?}",
+                rt.state.query
+            );
+        };
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(7)]]);
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn live_query_dml_reports_rows_affected_and_ddl_drops() {
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_query_dml;
+                 CREATE TABLE grimo_query_dml (
+                     id BIGINT PRIMARY KEY,
+                     label TEXT NOT NULL
+                 );",
+            )
+            .expect("create dml table");
+
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        type_into(
+            &mut rt,
+            "query-editor",
+            "INSERT INTO grimo_query_dml (id, label) VALUES (1, 'alpha')",
+        );
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected insert results, got {:?}", rt.state.query);
+        };
+        assert_eq!(result.rows_affected, 1);
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("query-rows-affected").is_some());
+        let count: i64 = client
+            .query_one("SELECT count(*) FROM grimo_query_dml", &[])
+            .expect("count inserted rows")
+            .get(0);
+        assert_eq!(count, 1);
+
+        replace_into(&mut rt, "query-editor", "DROP TABLE grimo_query_dml");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected drop results, got {:?}", rt.state.query);
+        };
+        assert!(result.columns.is_empty());
+        assert!(result.rows.is_empty());
+        let exists: bool = client
+            .query_one("SELECT to_regclass('grimo_query_dml') IS NOT NULL", &[])
+            .expect("check table dropped")
+            .get(0);
+        assert!(!exists, "table should be dropped");
+
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_query_dml;")
+            .expect("cleanup dml table");
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
     fn accessibility_audit_passes_in_every_scene() {
+        assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
         for (name, apply) in SCENES {
             let mut state = State::default();
             apply(&mut state);
-            let env = Env { system_dark: true, scale: 2.0 };
+            let env = Env {
+                system_dark: true,
+                scale: 2.0,
+            };
             let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
             rt.frame(0.0);
             let issues = rt.a11y_audit();

@@ -433,9 +433,7 @@ impl BrowseState {
                     *self = BrowseState::Hidden;
                     Effects::quiet()
                 }
-                E::Loaded(_, _, _) | E::Failed(_, _, _) => {
-                    Effects::ignored(state, event_name)
-                }
+                E::Loaded(_, _, _) | E::Failed(_, _, _) => Effects::ignored(state, event_name),
             },
             BrowseState::Loading(target, offset) => match event {
                 E::Loaded(reply_target, reply_offset, page)
@@ -467,9 +465,7 @@ impl BrowseState {
                     *self = BrowseState::Hidden;
                     Effects::quiet()
                 }
-                E::Loaded(_, _, _) | E::Failed(_, _, _) => {
-                    Effects::ignored(state, event_name)
-                }
+                E::Loaded(_, _, _) | E::Failed(_, _, _) => Effects::ignored(state, event_name),
             },
         }
     }
@@ -544,9 +540,9 @@ impl SqlValue {
                 map_value(row, idx, SqlValue::Text)
             }
             OID_BYTEA => map_value(row, idx, SqlValue::Bytes),
-            OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-                map_value(row, idx, |value: SystemTime| SqlValue::Text(format_timestamp(value)))
-            }
+            OID_TIMESTAMP | OID_TIMESTAMPTZ => map_value(row, idx, |value: SystemTime| {
+                SqlValue::Text(format_timestamp(value))
+            }),
             _ => None,
         };
         if let Some(value) = mapped {
@@ -579,8 +575,7 @@ fn format_timestamp(time: SystemTime) -> String {
     let hour = day_secs / 3_600;
     let minute = (day_secs % 3_600) / 60;
     let second = day_secs % 60;
-    let mut formatted =
-        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+    let mut formatted = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
     let micros = nanos / 1_000;
     if micros != 0 {
         let fraction = format!("{micros:06}");
@@ -618,30 +613,12 @@ pub struct QueryResult {
 }
 
 impl QueryResult {
-    pub fn from_pg_rows(rows: &[postgres::Row], rows_affected: u64, execution_ms: f64) -> Self {
-        let columns = match rows.first() {
-            Some(row) => row
-                .columns()
-                .iter()
-                .map(|column| ResultColumn {
-                    name: column.name().to_string(),
-                    type_name: column.type_().name().to_string(),
-                })
-                .collect(),
-            None => Vec::new(),
-        };
-        let rows = rows
-            .iter()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, column)| {
-                        SqlValue::from_row(row, idx, column.type_().oid())
-                    })
-                    .collect()
-            })
-            .collect();
+    pub fn from_parts(
+        columns: Vec<ResultColumn>,
+        rows: Vec<Vec<SqlValue>>,
+        rows_affected: u64,
+        execution_ms: f64,
+    ) -> Self {
         Self {
             columns,
             rows,
@@ -649,6 +626,40 @@ impl QueryResult {
             execution_ms,
         }
     }
+
+    pub fn from_pg_rows(rows: &[postgres::Row], rows_affected: u64, execution_ms: f64) -> Self {
+        let columns = match rows.first() {
+            Some(row) => columns_from_pg_columns(row.columns()),
+            None => Vec::new(),
+        };
+        Self::from_parts(columns, rows_from_pg(rows), rows_affected, execution_ms)
+    }
+}
+
+pub fn columns_from_statement(statement: &postgres::Statement) -> Vec<ResultColumn> {
+    columns_from_pg_columns(statement.columns())
+}
+
+fn columns_from_pg_columns(columns: &[postgres::Column]) -> Vec<ResultColumn> {
+    columns
+        .iter()
+        .map(|column| ResultColumn {
+            name: column.name().to_string(),
+            type_name: column.type_().name().to_string(),
+        })
+        .collect()
+}
+
+pub fn rows_from_pg(rows: &[postgres::Row]) -> Vec<Vec<SqlValue>> {
+    rows.iter()
+        .map(|row| {
+            row.columns()
+                .iter()
+                .enumerate()
+                .map(|(idx, column)| SqlValue::from_row(row, idx, column.type_().oid()))
+                .collect()
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +900,19 @@ mod tests {
             effects.actions.is_empty() && effects.log.len() == 1 && *state == before,
             "illegal transition should be ignored: {path}"
         );
+    }
+
+    #[test]
+    fn query_result_from_parts_keeps_columns_without_rows() {
+        let columns = vec![ResultColumn {
+            name: "one".into(),
+            type_name: "int4".into(),
+        }];
+        let result = QueryResult::from_parts(columns.clone(), Vec::new(), 0, 1.5);
+        assert_eq!(result.columns, columns);
+        assert!(result.rows.is_empty());
+        assert_eq!(result.rows_affected, 0);
+        assert_eq!(result.execution_ms, 1.5);
     }
 
     #[test]
@@ -1321,18 +1345,11 @@ mod tests {
 
         let mut state = BrowseState::Loading(target.clone(), 20);
         let effects = state.step(BrowseEvent::Loaded(target.clone(), 20, page.clone()));
-        assert_eq!(
-            state,
-            BrowseState::Loaded(target.clone(), 20, page.clone())
-        );
+        assert_eq!(state, BrowseState::Loaded(target.clone(), 20, page.clone()));
         assert_eq!(effects, Effects::quiet());
 
         let mut state = BrowseState::Loading(target.clone(), 20);
-        let effects = state.step(BrowseEvent::Failed(
-            target.clone(),
-            20,
-            "boom".into(),
-        ));
+        let effects = state.step(BrowseEvent::Failed(target.clone(), 20, "boom".into()));
         assert_eq!(state, BrowseState::Failed(target.clone(), "boom".into()));
         assert_eq!(effects, Effects::quiet());
 

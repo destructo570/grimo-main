@@ -1,18 +1,19 @@
 //! Persistent worker-thread database executor.
 
 use std::collections::HashMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
 
 use postgres::{Client, NoTls};
 
+use crate::AppEvent;
 use crate::model::{
     Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
-    ConnectionConfig, ConnectionInfo, QueryResult, SchemaEntry, TableEntry, TableKind,
+    ConnectionConfig, ConnectionInfo, QueryEvent, QueryResult, SchemaEntry, TableEntry, TableKind,
+    columns_from_statement, rows_from_pg,
 };
-use crate::AppEvent;
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
 const CATALOG_COLUMNS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS table, a.attname AS column, format_type(a.atttypid, a.atttypmod) AS data_type, NOT a.attnotnull AS nullable, EXISTS (SELECT 1 FROM pg_constraint p WHERE p.conrelid = c.oid AND p.contype = 'p' AND a.attnum = ANY (p.conkey)) AS primary_key FROM pg_attribute a JOIN pg_class c ON a.attrelid = c.oid JOIN pg_namespace n ON c.relnamespace = n.oid WHERE c.relkind IN ('r','v') AND a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2, a.attnum";
@@ -26,6 +27,9 @@ pub enum DbCommand {
         order_by: Option<String>,
         offset: u64,
         limit: u64,
+    },
+    Execute {
+        sql: String,
     },
 }
 
@@ -58,6 +62,10 @@ impl DbHandle {
             limit,
         });
     }
+
+    pub fn execute(&self, sql: String) {
+        let _ = self.commands.send(DbCommand::Execute { sql });
+    }
 }
 
 /// Connects on a dedicated thread, owns the client, and serves commands until shut down.
@@ -84,12 +92,8 @@ pub fn spawn_worker(
                         Ok(DbCommand::Shutdown) | Err(_) => break,
                         Ok(DbCommand::LoadCatalog) => {
                             let event = match load_catalog(&mut client, &thread_config) {
-                                Ok(catalog) => {
-                                    AppEvent::Catalog(CatalogEvent::Loaded(catalog))
-                                }
-                                Err(message) => {
-                                    AppEvent::Catalog(CatalogEvent::Failed(message))
-                                }
+                                Ok(catalog) => AppEvent::Catalog(CatalogEvent::Loaded(catalog)),
+                                Err(message) => AppEvent::Catalog(CatalogEvent::Failed(message)),
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
@@ -109,12 +113,19 @@ pub fn spawn_worker(
                                 offset,
                                 limit,
                             ) {
-                                Ok(page) => AppEvent::Browse(BrowseEvent::Loaded(
-                                    target, offset, page,
-                                )),
-                                Err(message) => AppEvent::Browse(BrowseEvent::Failed(
-                                    target, offset, message,
-                                )),
+                                Ok(page) => {
+                                    AppEvent::Browse(BrowseEvent::Loaded(target, offset, page))
+                                }
+                                Err(message) => {
+                                    AppEvent::Browse(BrowseEvent::Failed(target, offset, message))
+                                }
+                            };
+                            send_event(&thread_events, event, &thread_waker);
+                        }
+                        Ok(DbCommand::Execute { sql }) => {
+                            let event = match execute_sql(&mut client, &thread_config, &sql) {
+                                Ok(result) => AppEvent::Query(QueryEvent::Finished(result)),
+                                Err(message) => AppEvent::Query(QueryEvent::Failed(message)),
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
@@ -122,11 +133,7 @@ pub fn spawn_worker(
                 }
                 drop(client);
             }
-            Err(event) => send_event(
-                &thread_events,
-                AppEvent::Conn(event),
-                &thread_waker,
-            ),
+            Err(event) => send_event(&thread_events, AppEvent::Conn(event), &thread_waker),
         });
     if let Err(err) = spawned {
         send_event(
@@ -195,6 +202,47 @@ fn browse_queries(
     (count_sql, select_sql)
 }
 
+fn execute_sql(
+    client: &mut Client,
+    config: &ConnectionConfig,
+    sql: &str,
+) -> Result<QueryResult, String> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<QueryResult, String> {
+        let statement = client
+            .prepare(sql)
+            .map_err(|err| redact_error(&err, config))?;
+        let columns = columns_from_statement(&statement);
+        let started = Instant::now();
+        if columns.is_empty() {
+            let affected = client
+                .execute(&statement, &[])
+                .map_err(|err| redact_error(&err, config))?;
+            let execution_ms = started.elapsed().as_secs_f64() * 1e3;
+            Ok(QueryResult::from_parts(
+                Vec::new(),
+                Vec::new(),
+                affected,
+                execution_ms,
+            ))
+        } else {
+            let rows = client
+                .query(&statement, &[])
+                .map_err(|err| redact_error(&err, config))?;
+            let execution_ms = started.elapsed().as_secs_f64() * 1e3;
+            Ok(QueryResult::from_parts(
+                columns,
+                rows_from_pg(&rows),
+                rows.len() as u64,
+                execution_ms,
+            ))
+        }
+    }));
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err("query worker panicked".into()),
+    }
+}
+
 fn load_page(
     client: &mut Client,
     config: &ConnectionConfig,
@@ -213,10 +261,7 @@ fn load_page(
             .get(0);
         let started = Instant::now();
         let rows = client
-            .query(
-                &select_sql,
-                &[&(limit as i64), &(offset as i64)],
-            )
+            .query(&select_sql, &[&(limit as i64), &(offset as i64)])
             .map_err(|err| redact_credentials(&err.to_string(), config))?;
         let execution_ms = started.elapsed().as_secs_f64() * 1e3;
         let result = QueryResult::from_pg_rows(&rows, rows.len() as u64, execution_ms);
@@ -244,13 +289,15 @@ fn build_catalog(relations: &[postgres::Row], columns: &[postgres::Row]) -> Cata
             "v" => TableKind::View,
             _ => continue,
         };
-        let schema_idx = *schema_indexes.entry(schema_name.clone()).or_insert_with(|| {
-            catalog.push(SchemaEntry {
-                name: schema_name.clone(),
-                tables: Vec::new(),
+        let schema_idx = *schema_indexes
+            .entry(schema_name.clone())
+            .or_insert_with(|| {
+                catalog.push(SchemaEntry {
+                    name: schema_name.clone(),
+                    tables: Vec::new(),
+                });
+                catalog.len() - 1
             });
-            catalog.len() - 1
-        });
         let table_idx = catalog[schema_idx].tables.len();
         catalog[schema_idx].tables.push(TableEntry {
             name: name.clone(),
@@ -276,9 +323,7 @@ fn build_catalog(relations: &[postgres::Row], columns: &[postgres::Row]) -> Cata
     catalog
 }
 
-fn connect_worker_client(
-    config: &ConnectionConfig,
-) -> Result<(Client, ConnectionInfo), ConnEvent> {
+fn connect_worker_client(config: &ConnectionConfig) -> Result<(Client, ConnectionInfo), ConnEvent> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let mut client = Client::connect(&config.url(), NoTls)
             .map_err(|err| redact_credentials(&err.to_string(), config))?;
@@ -299,6 +344,20 @@ fn connect_worker_client(
         Ok(Err(message)) => Err(ConnEvent::Failed(message)),
         Err(_) => Err(ConnEvent::Failed("connection worker panicked".into())),
     }
+}
+
+fn redact_error(err: &postgres::Error, config: &ConnectionConfig) -> String {
+    let mut message = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(next) = source {
+        let text = next.to_string();
+        if !text.is_empty() && !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = next.source();
+    }
+    redact_credentials(&message, config)
 }
 
 fn redact_credentials(message: &str, config: &ConnectionConfig) -> String {
@@ -339,12 +398,8 @@ mod tests {
         assert!(quoted.contains("\"\""));
         assert!(!quoted.contains("\"x\"; DROP"));
 
-        let (count_sql, select_sql) = browse_queries(
-            hostile,
-            hostile,
-            &vec![hostile.to_string()],
-            Some(hostile),
-        );
+        let (count_sql, select_sql) =
+            browse_queries(hostile, hostile, &vec![hostile.to_string()], Some(hostile));
         for sql in [&count_sql, &select_sql] {
             assert!(!sql.contains("\"x\"; DROP"), "unquoted identifier in {sql}");
         }

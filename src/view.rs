@@ -5,11 +5,11 @@ use std::borrow::Cow;
 
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Cell, Dialog, Field, Select, Sidebar, SidebarHeader, SidebarRow,
-    SidebarSection, Spinner, Table, TableColumn, TextField, TextInput, Tree,
+    Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
+    SidebarRow, SidebarSection, Spinner, Table, TableColumn, TextField, TextInput, Tree,
 };
 
-use crate::model::{BrowseState, CatalogState, ConnectionState, SqlValue};
+use crate::model::{BrowseState, CatalogState, ConnectionState, QueryResult, QueryState, SqlValue};
 use crate::{SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -89,11 +89,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .grow(1.0)
             .min_h(0.0)
             .gap(6.0)
-            .child(
-                text("Schema")
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            );
+            .child(text("Schema").font(k.ty.ui).color(k.c.text_muted));
         match &s.catalog {
             CatalogState::Loaded(_) => {
                 let tree = Tree::new(
@@ -228,137 +224,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(32.0)
         .py(24.0)
         .gap(12.0)
-        .child(
-            text("Connection")
-                .font(k.ty.ui)
-                .color(k.c.text_muted),
-        )
+        .child(text("Connection").font(k.ty.ui).color(k.c.text_muted))
         .child(status);
 
-    let pane_shell = |heading: String| {
-        col()
-            .key("browse-pane")
-            .grow(1.0)
-            .h_full()
-            .min_w(0.0)
-            .fill(k.c.bg_base)
-            .px(32.0)
-            .py(24.0)
-            .gap(12.0)
-            .child(text(heading).font(k.ty.ui).color(k.c.text_muted))
-    };
-
-    let main_pane = match &s.browse {
-        BrowseState::Hidden => status_pane,
-        BrowseState::Loading(target, _) => pane_shell(format!("{}.{}", target.schema, target.name))
-            .child(
-                row()
-                    .key("browse-loading")
-                    .gap(8.0)
-                    .center_y()
-                    .child(Spinner::new().essential(true).build(k))
-                    .child(
-                        text("Loading data…")
-                            .font(k.ty.body)
-                            .color(k.c.text_muted),
-                    ),
-            ),
-        BrowseState::Failed(target, message) => pane_shell(format!(
-            "{}.{}",
-            target.schema, target.name
-        ))
-        .child(
-            text(message.clone())
-                .key("browse-error")
-                .font(k.ty.body)
-                .color(k.c.danger.fg)
-                .wrap(),
-        ),
-        BrowseState::Loaded(target, offset, page) => {
-            let mut table = Table::new(
-                |s: &State| &s.browse_table,
-                |s: &mut State| &mut s.browse_table,
-                |s: &State| match &s.browse {
-                    BrowseState::Loaded(_, _, page) => page.result.rows.len(),
-                    _ => 0,
-                },
-                |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
-            )
-            .key("browse-table")
-            .column(
-                TableColumn::new("__row", "#")
-                    .label("Row")
-                    .width(56.0)
-                    .row_header(true),
-            );
-            for column in &page.result.columns {
-                table = table.column(TableColumn::new(
-                    column.name.clone(),
-                    column.name.clone(),
-                ));
-            }
-            let grid = table
-                .cell(|s: &State, row_idx, column_id| {
-                    let BrowseState::Loaded(_, offset, page) = &s.browse else {
-                        return Cell::text("");
-                    };
-                    if column_id == "__row" {
-                        return Cell::text(format!("{}", offset + row_idx as u64 + 1))
-                            .mono()
-                            .muted();
-                    }
-                    let Some(column_idx) = page
-                        .result
-                        .columns
-                        .iter()
-                        .position(|column| column.name == column_id)
-                    else {
-                        return Cell::text("");
-                    };
-                    match page.result.rows.get(row_idx).and_then(|row| row.get(column_idx)) {
-                        None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
-                        Some(value) => Cell::text(format_value(value)),
-                    }
-                })
-                .build(s, &k)
-                .grow(1.0)
-                .min_h(0.0);
-
-            let start = if page.total_rows == 0 { 0 } else { offset + 1 };
-            let end = (offset + page.result.rows.len() as u64).min(page.total_rows);
-            let prev_disabled = *offset == 0;
-            let next_disabled = offset + crate::PAGE_SIZE >= page.total_rows;
-            let pagination = row()
-                .key("browse-pagination")
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(format!("{start}–{end} of {}", page.total_rows))
-                        .key("browse-range")
-                        .font(k.ty.body)
-                        .color(k.c.text_muted),
-                )
-                .child(
-                    Button::new("Previous")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(prev_disabled)
-                        .on_press(|s: &mut State| crate::browse_prev(s))
-                        .build(k)
-                        .key("browse-prev"),
-                )
-                .child(
-                    Button::new("Next")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(next_disabled)
-                        .on_press(|s: &mut State| crate::browse_next(s))
-                        .build(k)
-                        .key("browse-next"),
-                );
-
-            pane_shell(format!("{}.{}", target.schema, target.name))
-                .child(grid)
-                .child(pagination)
-        }
+    let main_pane = if matches!(s.conn, ConnectionState::Connected(_)) {
+        query_pane(s, k)
+    } else {
+        status_pane
     };
 
     let body = row()
@@ -445,23 +317,24 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 TextField::new("Database", &draft.database)
                     .placeholder("postgres")
-                    .on_edit(|s: &mut State| {
-                        &mut s.dialog.as_mut().expect("dialog open").database
-                    })
+                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").database)
                     .build(k)
                     .key("draft-database"),
             )
             .child(
-                Select::new("draft-ssl", &["disable", "prefer", "require", "verify-full"])
-                    .current(Some(draft.ssl.as_str()))
-                    .open(draft.ssl_open)
-                    .label("SSL mode")
-                    .on_toggle(|s: &mut State| crate::toggle_dialog_ssl(s))
-                    .on_close(|s: &mut State| crate::close_ssl_menu(s))
-                    .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
-                        crate::choose_dialog_ssl(s, value)
-                    })
-                    .build(k, &mut layer),
+                Select::new(
+                    "draft-ssl",
+                    &["disable", "prefer", "require", "verify-full"],
+                )
+                .current(Some(draft.ssl.as_str()))
+                .open(draft.ssl_open)
+                .label("SSL mode")
+                .on_toggle(|s: &mut State| crate::toggle_dialog_ssl(s))
+                .on_close(|s: &mut State| crate::close_ssl_menu(s))
+                .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+                    crate::choose_dialog_ssl(s, value)
+                })
+                .build(k, &mut layer),
             );
 
         let buttons = row()
@@ -501,6 +374,262 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     rune_kit::root(body, layer)
+}
+
+fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
+    let running = matches!(s.query, QueryState::Running(_));
+    let editor = CodeEditor::new(&s.query_edit)
+        .key("query-editor")
+        .label("SQL query")
+        .placeholder("SELECT 1")
+        .on_edit(|s: &mut State| &mut s.query_edit)
+        .on_submit(|s: &mut State, _: &mut Tx| crate::run_query(s))
+        .height(160.0)
+        .build(k);
+
+    let mut toolbar = row()
+        .key("query-toolbar")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Run")
+                .variant(ButtonVariant::Submit)
+                .disabled(running)
+                .on_press(|s: &mut State| crate::run_query(s))
+                .build(k)
+                .key("run-query"),
+        );
+    if let QueryState::Results(result) = &s.query {
+        toolbar = toolbar.child(
+            text(format!("{:.1} ms", result.execution_ms))
+                .key("query-time")
+                .font(k.ty.mono)
+                .color(k.c.text_muted),
+        );
+    }
+
+    let editor_area = col()
+        .key("query-editor-area")
+        .w_full()
+        .gap(8.0)
+        .child(toolbar)
+        .child(editor);
+
+    let results_body = match &s.query {
+        QueryState::Running(_) => row()
+            .key("query-loading")
+            .gap(8.0)
+            .center_y()
+            .child(Spinner::new().essential(true).build(k))
+            .child(text("Running query…").font(k.ty.body).color(k.c.text_muted)),
+        QueryState::Error(message) => text(message.clone())
+            .key("query-error")
+            .font(k.ty.body)
+            .color(k.c.danger.fg)
+            .wrap(),
+        QueryState::Results(result) => {
+            if result.columns.is_empty() {
+                let message = if result.rows_affected > 0 {
+                    format!("{} rows affected", result.rows_affected)
+                } else {
+                    "Statement executed".to_string()
+                };
+                text(message)
+                    .key("query-rows-affected")
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
+            } else {
+                results_grid(s, result, k)
+            }
+        }
+        QueryState::Idle => {
+            if matches!(s.browse, BrowseState::Hidden) {
+                text("Run a query to see results")
+                    .key("query-idle")
+                    .font(k.ty.body)
+                    .color(k.c.text_muted)
+            } else {
+                browse_pane(s, k)
+            }
+        }
+    };
+
+    let results_area = col()
+        .key("query-results")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(8.0)
+        .child(results_body);
+
+    col()
+        .key("query-pane")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .fill(k.c.bg_base)
+        .px(24.0)
+        .py(18.0)
+        .gap(12.0)
+        .child(editor_area)
+        .child(results_area)
+}
+
+fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
+    let mut table = Table::new(
+        |s: &State| &s.results_table,
+        |s: &mut State| &mut s.results_table,
+        |s: &State| match &s.query {
+            QueryState::Results(result) => result.rows.len(),
+            _ => 0,
+        },
+        |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
+    )
+    .key("results-table");
+    for (idx, column) in result.columns.iter().enumerate() {
+        table = table.column(
+            TableColumn::new(format!("col-{idx}"), column.name.clone()).label(column.name.clone()),
+        );
+    }
+    table
+        .cell(|s: &State, row_idx, column_id| {
+            let QueryState::Results(result) = &s.query else {
+                return Cell::text("");
+            };
+            let Some(column_idx) = column_id
+                .strip_prefix("col-")
+                .and_then(|index| index.parse::<usize>().ok())
+            else {
+                return Cell::text("");
+            };
+            match result.rows.get(row_idx).and_then(|row| row.get(column_idx)) {
+                None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
+                Some(value) => Cell::text(format_value(value)),
+            }
+        })
+        .build(s, k)
+        .grow(1.0)
+        .min_h(0.0)
+}
+
+fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
+    let shell = |heading: String| {
+        col()
+            .key("browse-pane")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .child(text(heading).font(k.ty.ui).color(k.c.text_muted))
+    };
+    match &s.browse {
+        BrowseState::Hidden => col().key("browse-pane"),
+        BrowseState::Loading(target, _) => shell(format!("{}.{}", target.schema, target.name))
+            .child(
+                row()
+                    .key("browse-loading")
+                    .gap(8.0)
+                    .center_y()
+                    .child(Spinner::new().essential(true).build(k))
+                    .child(text("Loading data…").font(k.ty.body).color(k.c.text_muted)),
+            ),
+        BrowseState::Failed(target, message) => shell(format!("{}.{}", target.schema, target.name))
+            .child(
+                text(message.clone())
+                    .key("browse-error")
+                    .font(k.ty.body)
+                    .color(k.c.danger.fg)
+                    .wrap(),
+            ),
+        BrowseState::Loaded(target, offset, page) => {
+            let mut table = Table::new(
+                |s: &State| &s.browse_table,
+                |s: &mut State| &mut s.browse_table,
+                |s: &State| match &s.browse {
+                    BrowseState::Loaded(_, _, page) => page.result.rows.len(),
+                    _ => 0,
+                },
+                |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
+            )
+            .key("browse-table")
+            .column(
+                TableColumn::new("__row", "#")
+                    .label("Row")
+                    .width(56.0)
+                    .row_header(true),
+            );
+            for column in &page.result.columns {
+                table = table.column(TableColumn::new(column.name.clone(), column.name.clone()));
+            }
+            let grid = table
+                .cell(|s: &State, row_idx, column_id| {
+                    let BrowseState::Loaded(_, offset, page) = &s.browse else {
+                        return Cell::text("");
+                    };
+                    if column_id == "__row" {
+                        return Cell::text(format!("{}", offset + row_idx as u64 + 1))
+                            .mono()
+                            .muted();
+                    }
+                    let Some(column_idx) = page
+                        .result
+                        .columns
+                        .iter()
+                        .position(|column| column.name == column_id)
+                    else {
+                        return Cell::text("");
+                    };
+                    match page
+                        .result
+                        .rows
+                        .get(row_idx)
+                        .and_then(|row| row.get(column_idx))
+                    {
+                        None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
+                        Some(value) => Cell::text(format_value(value)),
+                    }
+                })
+                .build(s, k)
+                .grow(1.0)
+                .min_h(0.0);
+
+            let start = if page.total_rows == 0 { 0 } else { offset + 1 };
+            let end = (offset + page.result.rows.len() as u64).min(page.total_rows);
+            let prev_disabled = *offset == 0;
+            let next_disabled = offset + crate::PAGE_SIZE >= page.total_rows;
+            let pagination = row()
+                .key("browse-pagination")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("{start}–{end} of {}", page.total_rows))
+                        .key("browse-range")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Previous")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(prev_disabled)
+                        .on_press(|s: &mut State| crate::browse_prev(s))
+                        .build(k)
+                        .key("browse-prev"),
+                )
+                .child(
+                    Button::new("Next")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(next_disabled)
+                        .on_press(|s: &mut State| crate::browse_next(s))
+                        .build(k)
+                        .key("browse-next"),
+                );
+
+            shell(format!("{}.{}", target.schema, target.name))
+                .child(grid)
+                .child(pagination)
+        }
+    }
 }
 
 fn format_value(value: &SqlValue) -> String {
