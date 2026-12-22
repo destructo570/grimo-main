@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
+use std::time::Instant;
 
 use postgres::{Client, NoTls};
 
 use crate::model::{
-    Auth, Catalog, CatalogEvent, ColumnEntry, ConnEvent, ConnectionConfig, ConnectionInfo,
-    SchemaEntry, TableEntry, TableKind,
+    Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
+    ConnectionConfig, ConnectionInfo, QueryResult, SchemaEntry, TableEntry, TableKind,
 };
 use crate::AppEvent;
 
@@ -19,6 +20,13 @@ const CATALOG_COLUMNS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS tabl
 pub enum DbCommand {
     Shutdown,
     LoadCatalog,
+    Browse {
+        target: BrowseTarget,
+        columns: Vec<String>,
+        order_by: Option<String>,
+        offset: u64,
+        limit: u64,
+    },
 }
 
 pub struct DbHandle {
@@ -32,6 +40,23 @@ impl DbHandle {
 
     pub fn load_catalog(&self) {
         let _ = self.commands.send(DbCommand::LoadCatalog);
+    }
+
+    pub fn browse(
+        &self,
+        target: BrowseTarget,
+        columns: Vec<String>,
+        order_by: Option<String>,
+        offset: u64,
+        limit: u64,
+    ) {
+        let _ = self.commands.send(DbCommand::Browse {
+            target,
+            columns,
+            order_by,
+            offset,
+            limit,
+        });
     }
 }
 
@@ -65,6 +90,31 @@ pub fn spawn_worker(
                                 Err(message) => {
                                     AppEvent::Catalog(CatalogEvent::Failed(message))
                                 }
+                            };
+                            send_event(&thread_events, event, &thread_waker);
+                        }
+                        Ok(DbCommand::Browse {
+                            target,
+                            columns,
+                            order_by,
+                            offset,
+                            limit,
+                        }) => {
+                            let event = match load_page(
+                                &mut client,
+                                &thread_config,
+                                &target,
+                                &columns,
+                                order_by.as_deref(),
+                                offset,
+                                limit,
+                            ) {
+                                Ok(page) => AppEvent::Browse(BrowseEvent::Loaded(
+                                    target, offset, page,
+                                )),
+                                Err(message) => AppEvent::Browse(BrowseEvent::Failed(
+                                    target, offset, message,
+                                )),
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
@@ -112,6 +162,72 @@ fn load_catalog(client: &mut Client, config: &ConnectionConfig) -> Result<Catalo
     match outcome {
         Ok(result) => result,
         Err(_) => Err("catalog worker panicked".into()),
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+fn browse_queries(
+    schema: &str,
+    name: &str,
+    columns: &[String],
+    order_by: Option<&str>,
+) -> (String, String) {
+    let relation = format!("{}.{}", quote_ident(schema), quote_ident(name));
+    let count_sql = format!("SELECT count(*) FROM {relation}");
+    let selected = if columns.is_empty() {
+        "*".to_string()
+    } else {
+        columns
+            .iter()
+            .map(|column| quote_ident(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut select_sql = format!("SELECT {selected} FROM {relation}");
+    if let Some(column) = order_by {
+        select_sql.push_str(" ORDER BY ");
+        select_sql.push_str(&quote_ident(column));
+    }
+    select_sql.push_str(" LIMIT $1 OFFSET $2");
+    (count_sql, select_sql)
+}
+
+fn load_page(
+    client: &mut Client,
+    config: &ConnectionConfig,
+    target: &BrowseTarget,
+    columns: &[String],
+    order_by: Option<&str>,
+    offset: u64,
+    limit: u64,
+) -> Result<BrowsePage, String> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<BrowsePage, String> {
+        let (count_sql, select_sql) =
+            browse_queries(&target.schema, &target.name, columns, order_by);
+        let total: i64 = client
+            .query_one(&count_sql, &[])
+            .map_err(|err| redact_credentials(&err.to_string(), config))?
+            .get(0);
+        let started = Instant::now();
+        let rows = client
+            .query(
+                &select_sql,
+                &[&(limit as i64), &(offset as i64)],
+            )
+            .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        let execution_ms = started.elapsed().as_secs_f64() * 1e3;
+        let result = QueryResult::from_pg_rows(&rows, rows.len() as u64, execution_ms);
+        Ok(BrowsePage {
+            result,
+            total_rows: total.max(0) as u64,
+        })
+    }));
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err("browse worker panicked".into()),
     }
 }
 
@@ -211,6 +327,34 @@ mod tests {
             ssl: SslMode::Prefer,
             tunnel: None,
         }
+    }
+
+    #[test]
+    fn quote_ident_blocks_sql_injection() {
+        assert_eq!(quote_ident("plain"), "\"plain\"");
+        let hostile = "x\"; DROP TABLE t; --";
+        let quoted = quote_ident(hostile);
+        assert_eq!(quoted, "\"x\"\"; DROP TABLE t; --\"");
+        assert!(quoted.starts_with('"') && quoted.ends_with('"'));
+        assert!(quoted.contains("\"\""));
+        assert!(!quoted.contains("\"x\"; DROP"));
+
+        let (count_sql, select_sql) = browse_queries(
+            hostile,
+            hostile,
+            &vec![hostile.to_string()],
+            Some(hostile),
+        );
+        for sql in [&count_sql, &select_sql] {
+            assert!(!sql.contains("\"x\"; DROP"), "unquoted identifier in {sql}");
+        }
+        assert_eq!(
+            count_sql,
+            "SELECT count(*) FROM \"x\"\"; DROP TABLE t; --\".\"x\"\"; DROP TABLE t; --\""
+        );
+        assert!(select_sql.starts_with(
+            "SELECT \"x\"\"; DROP TABLE t; --\" FROM \"x\"\"; DROP TABLE t; --\".\"x\"\"; DROP TABLE t; --\" ORDER BY \"x\"\"; DROP TABLE t; --\" LIMIT $1 OFFSET $2"
+        ));
     }
 
     #[test]

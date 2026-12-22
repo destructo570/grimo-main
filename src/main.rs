@@ -13,14 +13,16 @@ use std::time::Duration;
 use rune::{AppSpec, TextEdit, Tx};
 
 use model::{
-    Action, Auth, Catalog, CatalogEvent, CatalogState, ColumnEntry, ConnEvent, ConnId,
-    ConnectionConfig, ConnectionInfo, ConnectionState, Effects, SchemaEntry, SslMode, TableEntry,
-    TableKind,
+    Action, Auth, BrowseEvent, BrowsePage, BrowseState, BrowseTarget, Catalog, CatalogEvent,
+    CatalogState, ColumnEntry, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo,
+    ConnectionState, Effects, QueryResult, ResultColumn, SchemaEntry, SqlValue, SslMode,
+    TableEntry, TableKind,
 };
 
 pub enum AppEvent {
     Conn(ConnEvent),
     Catalog(CatalogEvent),
+    Browse(BrowseEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,6 +45,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("connecting", scene_connecting),
     ("connected", scene_connected),
     ("connected-catalog", scene_connected_catalog),
+    ("browsing", scene_browsing),
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
@@ -123,6 +126,8 @@ pub struct State {
     pub conn: ConnectionState,
     pub catalog: CatalogState,
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
+    pub browse: BrowseState,
+    pub browse_table: rune_kit::TableState,
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
@@ -159,6 +164,8 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         conn: ConnectionState::Disconnected,
         catalog: CatalogState::NotLoaded,
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
+        browse: BrowseState::Hidden,
+        browse_table: rune_kit::TableState::new().key("browse-table"),
         db: None,
         dialog: None,
         next_conn_id,
@@ -208,6 +215,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         changed |= match event {
             AppEvent::Conn(event) => step_conn(s, event),
             AppEvent::Catalog(event) => step_catalog(s, event),
+            AppEvent::Browse(event) => step_browse(s, event),
         };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
@@ -236,6 +244,7 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
         ConnectionState::Connecting | ConnectionState::Connected(_)
     );
     let mut catalog_changed = false;
+    let mut browse_changed = false;
     if entered_connected {
         if let Some(handle) = s.db.as_ref() {
             handle.load_catalog();
@@ -243,8 +252,69 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
         catalog_changed = step_catalog(s, CatalogEvent::Load);
     } else if left_active {
         catalog_changed = step_catalog(s, CatalogEvent::Clear);
+        browse_changed = step_browse(s, BrowseEvent::Close);
     }
-    s.conn != before || catalog_changed
+    s.conn != before || catalog_changed || browse_changed
+}
+
+pub const PAGE_SIZE: u64 = 20;
+
+fn step_browse(s: &mut State, event: BrowseEvent) -> bool {
+    let before = s.browse.clone();
+    let _ = s.browse.step(event);
+    if s.browse != before && matches!(s.browse, BrowseState::Hidden) {
+        s.browse_table = rune_kit::TableState::new().key("browse-table");
+    }
+    s.browse != before
+}
+
+pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
+    let (columns, order_by) = {
+        let CatalogState::Loaded(catalog) = &s.catalog else {
+            return;
+        };
+        let Some(table) = catalog
+            .iter()
+            .find(|schema| schema.name == target.schema)
+            .and_then(|schema| schema.tables.iter().find(|table| table.name == target.name))
+        else {
+            return;
+        };
+        let columns: Vec<String> = table.columns.iter().map(|column| column.name.clone()).collect();
+        let order_by = table
+            .columns
+            .iter()
+            .find(|column| column.primary_key)
+            .map(|column| column.name.clone());
+        (columns, order_by)
+    };
+    if !step_browse(s, BrowseEvent::Open(target.clone(), offset)) {
+        return;
+    }
+    if let Some(handle) = s.db.as_ref() {
+        handle.browse(target, columns, order_by, offset, PAGE_SIZE);
+    }
+}
+
+pub fn browse_prev(s: &mut State) {
+    let BrowseState::Loaded(target, offset, _) = &s.browse else {
+        return;
+    };
+    let target = target.clone();
+    let next = offset.saturating_sub(PAGE_SIZE);
+    open_browse(s, target, next);
+}
+
+pub fn browse_next(s: &mut State) {
+    let BrowseState::Loaded(target, offset, page) = &s.browse else {
+        return;
+    };
+    if offset + PAGE_SIZE >= page.total_rows {
+        return;
+    }
+    let target = target.clone();
+    let next = offset + PAGE_SIZE;
+    open_browse(s, target, next);
 }
 
 fn step_catalog(s: &mut State, event: CatalogEvent) -> bool {
@@ -498,6 +568,40 @@ fn sample_catalog() -> Catalog {
             },
         ],
     }]
+}
+
+fn scene_browsing(s: &mut State) {
+    scene_connected_catalog(s);
+    let result = QueryResult {
+        columns: vec![
+            ResultColumn {
+                name: "id".into(),
+                type_name: "int4".into(),
+            },
+            ResultColumn {
+                name: "name".into(),
+                type_name: "text".into(),
+            },
+        ],
+        rows: vec![
+            vec![SqlValue::Int(1), SqlValue::Text("ada".into())],
+            vec![SqlValue::Int(2), SqlValue::Text("grace".into())],
+            vec![SqlValue::Int(3), SqlValue::Text("linus".into())],
+        ],
+        rows_affected: 3,
+        execution_ms: 0.5,
+    };
+    s.browse = BrowseState::Loaded(
+        BrowseTarget {
+            schema: "public".into(),
+            name: "users".into(),
+        },
+        0,
+        BrowsePage {
+            result,
+            total_rows: 3,
+        },
+    );
 }
 
 fn scene_failed(s: &mut State) {
@@ -1199,6 +1303,148 @@ mod tests {
                  DROP TABLE IF EXISTS grimo_catalog_users;",
             )
             .expect("cleanup catalog seed");
+    }
+
+    #[test]
+    fn browse_table_paginates_through_worker() {
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_browse_items;
+                 CREATE TABLE grimo_browse_items (
+                     id BIGINT PRIMARY KEY,
+                     label TEXT NOT NULL
+                 );",
+            )
+            .expect("create browse seed table");
+        for id in 0..25_i64 {
+            client
+                .execute(
+                    "INSERT INTO grimo_browse_items (id, label) VALUES ($1, $2)",
+                    &[&id, &format!("item-{id}")],
+                )
+                .expect("insert browse seed row");
+        }
+
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "conn-1");
+        click_key(&mut rt, "connect");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.catalog, CatalogState::Loaded(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live connection failed: {message}");
+            }
+            if let CatalogState::Failed(message) = &rt.state.catalog {
+                panic!("catalog load failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for catalog, conn {:?}, catalog {:?}",
+                rt.state.conn,
+                rt.state.catalog
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+
+        let node_key = "object:public:grimo_browse_items";
+        assert!(
+            rt.find(node_key).is_some(),
+            "schema tree should expose {node_key}"
+        );
+        click_key(&mut rt, node_key);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(&rt.state.browse, BrowseState::Loaded(_, 0, _)) {
+            if let BrowseState::Failed(_, message) = &rt.state.browse {
+                panic!("browse failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for first page, browse {:?}",
+                rt.state.browse
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        let BrowseState::Loaded(target, offset, page) = &rt.state.browse else {
+            unreachable!()
+        };
+        assert_eq!(target.schema, "public");
+        assert_eq!(target.name, "grimo_browse_items");
+        assert_eq!(*offset, 0);
+        assert_eq!(page.total_rows, 25);
+        assert_eq!(page.result.rows.len(), 20);
+        assert_eq!(
+            page.result.rows[0],
+            vec![SqlValue::Int(0), SqlValue::Text("item-0".into())]
+        );
+        assert_eq!(
+            page.result.rows[19],
+            vec![SqlValue::Int(19), SqlValue::Text("item-19".into())]
+        );
+
+        click_key(&mut rt, "browse-next");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match &rt.state.browse {
+                BrowseState::Loaded(_, 20, _) => break,
+                BrowseState::Failed(_, message) => panic!("next page failed: {message}"),
+                BrowseState::Loaded(_, offset, _) => {
+                    panic!("expected offset 20 after Next, got offset {offset}")
+                }
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for next page, browse {:?}",
+                rt.state.browse
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        let BrowseState::Loaded(_, offset, page) = &rt.state.browse else {
+            unreachable!()
+        };
+        assert_eq!(*offset, 20);
+        assert_eq!(page.total_rows, 25);
+        assert_eq!(page.result.rows.len(), 5);
+        assert_eq!(
+            page.result.rows[0],
+            vec![SqlValue::Int(20), SqlValue::Text("item-20".into())]
+        );
+
+        click_key(&mut rt, "browse-prev");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match &rt.state.browse {
+                BrowseState::Loaded(_, 0, _) => break,
+                BrowseState::Failed(_, message) => panic!("previous page failed: {message}"),
+                BrowseState::Loaded(_, offset, _) => {
+                    panic!("expected offset 0 after Previous, got offset {offset}")
+                }
+                _ => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for previous page, browse {:?}",
+                rt.state.browse
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        let BrowseState::Loaded(_, offset, page) = &rt.state.browse else {
+            unreachable!()
+        };
+        assert_eq!(*offset, 0);
+        assert_eq!(page.result.rows.len(), 20);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_browse_items;")
+            .expect("drop browse seed table");
     }
 
     #[test]

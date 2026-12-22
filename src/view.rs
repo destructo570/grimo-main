@@ -1,13 +1,15 @@
 //! View built from `rune-kit` design-system components on the OpenCode theme.
 //! Under `rune dev`, edits to function bodies in this file patch live without restarting.
 
+use std::borrow::Cow;
+
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Dialog, Field, Select, Sidebar, SidebarHeader, SidebarRow,
-    SidebarSection, Spinner, TextField, TextInput, Tree,
+    Button, ButtonVariant, Cell, Dialog, Field, Select, Sidebar, SidebarHeader, SidebarRow,
+    SidebarSection, Spinner, Table, TableColumn, TextField, TextInput, Tree,
 };
 
-use crate::model::{CatalogState, ConnectionState};
+use crate::model::{BrowseState, CatalogState, ConnectionState, SqlValue};
 use crate::{SchemaNode, State};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -100,6 +102,28 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     |node: &SchemaNode| node.label.as_str(),
                 )
                 .name("Schema")
+                .on_select(|s: &mut State, id: &str, _: &mut Tx| {
+                    let target = {
+                        let CatalogState::Loaded(catalog) = &s.catalog else {
+                            return;
+                        };
+                        catalog
+                            .iter()
+                            .flat_map(|schema| {
+                                schema.tables.iter().map(move |table| (schema, table))
+                            })
+                            .find(|(schema, table)| {
+                                format!("object:{}:{}", schema.name, table.name) == id
+                            })
+                            .map(|(schema, table)| crate::model::BrowseTarget {
+                                schema: schema.name.clone(),
+                                name: table.name.clone(),
+                            })
+                    };
+                    if let Some(target) = target {
+                        crate::open_browse(s, target, 0);
+                    }
+                })
                 .build(s, &k)
                 .grow(1.0)
                 .min_h(0.0);
@@ -211,6 +235,132 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         )
         .child(status);
 
+    let pane_shell = |heading: String| {
+        col()
+            .key("browse-pane")
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .fill(k.c.bg_base)
+            .px(32.0)
+            .py(24.0)
+            .gap(12.0)
+            .child(text(heading).font(k.ty.ui).color(k.c.text_muted))
+    };
+
+    let main_pane = match &s.browse {
+        BrowseState::Hidden => status_pane,
+        BrowseState::Loading(target, _) => pane_shell(format!("{}.{}", target.schema, target.name))
+            .child(
+                row()
+                    .key("browse-loading")
+                    .gap(8.0)
+                    .center_y()
+                    .child(Spinner::new().essential(true).build(k))
+                    .child(
+                        text("Loading data…")
+                            .font(k.ty.body)
+                            .color(k.c.text_muted),
+                    ),
+            ),
+        BrowseState::Failed(target, message) => pane_shell(format!(
+            "{}.{}",
+            target.schema, target.name
+        ))
+        .child(
+            text(message.clone())
+                .key("browse-error")
+                .font(k.ty.body)
+                .color(k.c.danger.fg)
+                .wrap(),
+        ),
+        BrowseState::Loaded(target, offset, page) => {
+            let mut table = Table::new(
+                |s: &State| &s.browse_table,
+                |s: &mut State| &mut s.browse_table,
+                |s: &State| match &s.browse {
+                    BrowseState::Loaded(_, _, page) => page.result.rows.len(),
+                    _ => 0,
+                },
+                |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
+            )
+            .key("browse-table")
+            .column(
+                TableColumn::new("__row", "#")
+                    .label("Row")
+                    .width(56.0)
+                    .row_header(true),
+            );
+            for column in &page.result.columns {
+                table = table.column(TableColumn::new(
+                    column.name.clone(),
+                    column.name.clone(),
+                ));
+            }
+            let grid = table
+                .cell(|s: &State, row_idx, column_id| {
+                    let BrowseState::Loaded(_, offset, page) = &s.browse else {
+                        return Cell::text("");
+                    };
+                    if column_id == "__row" {
+                        return Cell::text(format!("{}", offset + row_idx as u64 + 1))
+                            .mono()
+                            .muted();
+                    }
+                    let Some(column_idx) = page
+                        .result
+                        .columns
+                        .iter()
+                        .position(|column| column.name == column_id)
+                    else {
+                        return Cell::text("");
+                    };
+                    match page.result.rows.get(row_idx).and_then(|row| row.get(column_idx)) {
+                        None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
+                        Some(value) => Cell::text(format_value(value)),
+                    }
+                })
+                .build(s, &k)
+                .grow(1.0)
+                .min_h(0.0);
+
+            let start = if page.total_rows == 0 { 0 } else { offset + 1 };
+            let end = (offset + page.result.rows.len() as u64).min(page.total_rows);
+            let prev_disabled = *offset == 0;
+            let next_disabled = offset + crate::PAGE_SIZE >= page.total_rows;
+            let pagination = row()
+                .key("browse-pagination")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!("{start}–{end} of {}", page.total_rows))
+                        .key("browse-range")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                )
+                .child(
+                    Button::new("Previous")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(prev_disabled)
+                        .on_press(|s: &mut State| crate::browse_prev(s))
+                        .build(k)
+                        .key("browse-prev"),
+                )
+                .child(
+                    Button::new("Next")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(next_disabled)
+                        .on_press(|s: &mut State| crate::browse_next(s))
+                        .build(k)
+                        .key("browse-next"),
+                );
+
+            pane_shell(format!("{}.{}", target.schema, target.name))
+                .child(grid)
+                .child(pagination)
+        }
+    };
+
     let body = row()
         .w_full()
         .h_full()
@@ -224,7 +374,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .border(1.0, k.c.border_muted)
                 .child(sidebar),
         )
-        .child(status_pane);
+        .child(main_pane);
 
     if let Some(draft) = s.dialog.as_ref() {
         let title = if draft.editing.is_some() {
@@ -351,4 +501,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
 
     rune_kit::root(body, layer)
+}
+
+fn format_value(value: &SqlValue) -> String {
+    match value {
+        SqlValue::Null => "NULL".into(),
+        SqlValue::Bool(value) => value.to_string(),
+        SqlValue::Int(value) => value.to_string(),
+        SqlValue::Float(value) => value.to_string(),
+        SqlValue::Text(value) | SqlValue::Other(value) => value.clone(),
+        SqlValue::Bytes(bytes) => {
+            let mut out = String::from("\\x");
+            for byte in bytes {
+                out.push_str(&format!("{byte:02x}"));
+            }
+            out
+        }
+    }
 }

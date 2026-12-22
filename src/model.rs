@@ -378,6 +378,115 @@ impl CatalogEvent {
 }
 
 // ---------------------------------------------------------------------------
+// Table browser
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowseTarget {
+    pub schema: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BrowsePage {
+    pub result: QueryResult,
+    pub total_rows: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowseState {
+    Hidden,
+    Loading(BrowseTarget, u64),
+    Loaded(BrowseTarget, u64, BrowsePage),
+    Failed(BrowseTarget, String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BrowseEvent {
+    Open(BrowseTarget, u64),
+    Loaded(BrowseTarget, u64, BrowsePage),
+    Failed(BrowseTarget, u64, String),
+    Close,
+}
+
+impl BrowseState {
+    fn name(&self) -> &'static str {
+        match self {
+            BrowseState::Hidden => "Hidden",
+            BrowseState::Loading(_, _) => "Loading",
+            BrowseState::Loaded(_, _, _) => "Loaded",
+            BrowseState::Failed(_, _) => "Failed",
+        }
+    }
+
+    pub fn step(&mut self, event: BrowseEvent) -> Effects {
+        use BrowseEvent as E;
+        let state = self.name();
+        let event_name = event.name();
+        match self {
+            BrowseState::Hidden => match event {
+                E::Open(target, offset) => {
+                    *self = BrowseState::Loading(target, offset);
+                    Effects::quiet()
+                }
+                E::Close => {
+                    *self = BrowseState::Hidden;
+                    Effects::quiet()
+                }
+                E::Loaded(_, _, _) | E::Failed(_, _, _) => {
+                    Effects::ignored(state, event_name)
+                }
+            },
+            BrowseState::Loading(target, offset) => match event {
+                E::Loaded(reply_target, reply_offset, page)
+                    if reply_target == *target && reply_offset == *offset =>
+                {
+                    *self = BrowseState::Loaded(reply_target, reply_offset, page);
+                    Effects::quiet()
+                }
+                E::Failed(reply_target, reply_offset, message)
+                    if reply_target == *target && reply_offset == *offset =>
+                {
+                    *self = BrowseState::Failed(reply_target, message);
+                    Effects::quiet()
+                }
+                E::Open(_, _) | E::Loaded(_, _, _) | E::Failed(_, _, _) => {
+                    Effects::ignored(state, event_name)
+                }
+                E::Close => {
+                    *self = BrowseState::Hidden;
+                    Effects::quiet()
+                }
+            },
+            BrowseState::Loaded(_, _, _) | BrowseState::Failed(_, _) => match event {
+                E::Open(target, offset) => {
+                    *self = BrowseState::Loading(target, offset);
+                    Effects::quiet()
+                }
+                E::Close => {
+                    *self = BrowseState::Hidden;
+                    Effects::quiet()
+                }
+                E::Loaded(_, _, _) | E::Failed(_, _, _) => {
+                    Effects::ignored(state, event_name)
+                }
+            },
+        }
+    }
+}
+
+impl BrowseEvent {
+    fn name(&self) -> &'static str {
+        match self {
+            BrowseEvent::Open(_, _) => "Open",
+            BrowseEvent::Loaded(_, _, _) => "Loaded",
+            BrowseEvent::Failed(_, _, _) => "Failed",
+            BrowseEvent::Close => "Close",
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cell values and query results
 // ---------------------------------------------------------------------------
 
@@ -1174,6 +1283,144 @@ mod tests {
         assert_eq!(
             format_timestamp(UNIX_EPOCH - Duration::from_secs(1)),
             "1969-12-31 23:59:59"
+        );
+    }
+
+    fn sample_browse_page() -> BrowsePage {
+        BrowsePage {
+            result: sample_result(),
+            total_rows: 1,
+        }
+    }
+
+    fn sample_browse_target() -> BrowseTarget {
+        BrowseTarget {
+            schema: "public".into(),
+            name: "users".into(),
+        }
+    }
+
+    fn assert_browse_ignored(state: &mut BrowseState, event: BrowseEvent, path: &str) {
+        let before = state.clone();
+        let effects = state.step(event);
+        assert!(
+            effects.actions.is_empty() && effects.log.len() == 1 && *state == before,
+            "illegal transition should be ignored: {path}"
+        );
+    }
+
+    #[test]
+    fn browse_legal_transitions() {
+        let target = sample_browse_target();
+        let page = sample_browse_page();
+
+        let mut state = BrowseState::Hidden;
+        let effects = state.step(BrowseEvent::Open(target.clone(), 20));
+        assert_eq!(state, BrowseState::Loading(target.clone(), 20));
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = BrowseState::Loading(target.clone(), 20);
+        let effects = state.step(BrowseEvent::Loaded(target.clone(), 20, page.clone()));
+        assert_eq!(
+            state,
+            BrowseState::Loaded(target.clone(), 20, page.clone())
+        );
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = BrowseState::Loading(target.clone(), 20);
+        let effects = state.step(BrowseEvent::Failed(
+            target.clone(),
+            20,
+            "boom".into(),
+        ));
+        assert_eq!(state, BrowseState::Failed(target.clone(), "boom".into()));
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = BrowseState::Loaded(target.clone(), 20, page.clone());
+        let effects = state.step(BrowseEvent::Open(target.clone(), 0));
+        assert_eq!(state, BrowseState::Loading(target.clone(), 0));
+        assert_eq!(effects, Effects::quiet());
+
+        let mut state = BrowseState::Failed(target.clone(), "boom".into());
+        let effects = state.step(BrowseEvent::Open(target.clone(), 0));
+        assert_eq!(state, BrowseState::Loading(target, 0));
+        assert_eq!(effects, Effects::quiet());
+
+        for mut state in [
+            BrowseState::Hidden,
+            BrowseState::Loading(sample_browse_target(), 0),
+            BrowseState::Loaded(sample_browse_target(), 0, sample_browse_page()),
+            BrowseState::Failed(sample_browse_target(), "boom".into()),
+        ] {
+            let effects = state.step(BrowseEvent::Close);
+            assert_eq!(state, BrowseState::Hidden);
+            assert_eq!(effects, Effects::quiet());
+        }
+    }
+
+    #[test]
+    fn browse_illegal_transitions_are_ignored() {
+        let target = sample_browse_target();
+        let page = sample_browse_page();
+        let other = BrowseTarget {
+            schema: "public".into(),
+            name: "orders".into(),
+        };
+
+        assert_browse_ignored(
+            &mut BrowseState::Hidden,
+            BrowseEvent::Loaded(target.clone(), 0, page.clone()),
+            "Hidden + Loaded",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Hidden,
+            BrowseEvent::Failed(target.clone(), 0, "nope".into()),
+            "Hidden + Failed",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loading(target.clone(), 20),
+            BrowseEvent::Open(target.clone(), 0),
+            "Loading + Open",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loading(target.clone(), 20),
+            BrowseEvent::Loaded(target.clone(), 0, page.clone()),
+            "Loading(20) + Loaded(0)",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loading(target.clone(), 20),
+            BrowseEvent::Loaded(other.clone(), 20, page.clone()),
+            "Loading(users) + Loaded(orders)",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loading(target.clone(), 20),
+            BrowseEvent::Failed(target.clone(), 0, "late".into()),
+            "Loading(20) + Failed(0)",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loading(target.clone(), 20),
+            BrowseEvent::Failed(other.clone(), 20, "late".into()),
+            "Loading(users) + Failed(orders)",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loaded(target.clone(), 20, page.clone()),
+            BrowseEvent::Loaded(target.clone(), 20, page.clone()),
+            "Loaded + Loaded",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Loaded(target.clone(), 20, page.clone()),
+            BrowseEvent::Failed(target.clone(), 20, "late".into()),
+            "Loaded + Failed",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Failed(target.clone(), "boom".into()),
+            BrowseEvent::Loaded(target.clone(), 0, page.clone()),
+            "Failed + Loaded",
+        );
+        assert_browse_ignored(
+            &mut BrowseState::Failed(target.clone(), "boom".into()),
+            BrowseEvent::Failed(target.clone(), 0, "again".into()),
+            "Failed + Failed",
         );
     }
 
