@@ -4,9 +4,10 @@
 use std::borrow::Cow;
 
 use rune::{Cx, El, Tx, col, row, text};
+use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
     Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, Select, Sidebar, SidebarHeader,
-    SidebarRow, SidebarSection, Spinner, Table, TableColumn, TextField, TextInput, Tree,
+    SidebarRow, SidebarSection, Spinner, Table, TabStrip, TableColumn, TextField, TextInput, Tree,
 };
 
 use crate::model::{BrowseState, CatalogState, ConnectionState, QueryResult, QueryState, SqlValue};
@@ -377,12 +378,39 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 }
 
 fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
-    let running = matches!(s.query, QueryState::Running(_));
-    let editor = CodeEditor::new(&s.query_edit)
+    let tab = s.current_tab().expect("state has an active tab");
+    let running = matches!(tab.query, QueryState::Running(_));
+    let active_id = tab.id.to_string();
+    let strip = TabStrip::<State>::new("query-tabs", TabOrientation::Horizontal)
+        .tabs(
+            s.tabs.iter().map(|tab| {
+                TabItem::new(tab.id.to_string(), tab.title.clone()).closable(false)
+            }),
+        )
+        .active(Some(active_id.as_str()))
+        .on_select(|s: &mut State, id: &str, _: &mut Tx| {
+            if let Ok(id) = id.parse() {
+                crate::select_tab(s, id);
+            }
+        })
+        .trailing_action(
+            Button::new("+")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::new_query_tab(s))
+                .build(k)
+                .key("new-tab")
+                .help("New query tab"),
+        )
+        .trailing_width(32.0)
+        .build(k);
+    let editor = CodeEditor::new(&tab.edit)
         .key("query-editor")
         .label("SQL query")
+        .language("sql")
         .placeholder("SELECT 1")
-        .on_edit(|s: &mut State| &mut s.query_edit)
+        .on_edit(|s: &mut State| {
+            &mut s.current_tab_mut().expect("state has an active tab").edit
+        })
         .on_submit(|s: &mut State, _: &mut Tx| crate::run_query(s))
         .height(160.0)
         .build(k);
@@ -399,8 +427,20 @@ fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
                 .on_press(|s: &mut State| crate::run_query(s))
                 .build(k)
                 .key("run-query"),
+        )
+        .child(
+            Button::new("Close tab")
+                .variant(ButtonVariant::Neutral)
+                .disabled(s.tabs.len() <= 1)
+                .on_press(|s: &mut State| {
+                    if let Some(id) = s.active_tab {
+                        crate::close_query_tab(s, id);
+                    }
+                })
+                .build(k)
+                .key("close-tab"),
         );
-    if let QueryState::Results(result) = &s.query {
+    if let QueryState::Results(result) = &tab.query {
         toolbar = toolbar.child(
             text(format!("{:.1} ms", result.execution_ms))
                 .key("query-time")
@@ -413,10 +453,11 @@ fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
         .key("query-editor-area")
         .w_full()
         .gap(8.0)
+        .child(strip)
         .child(toolbar)
         .child(editor);
 
-    let results_body = match &s.query {
+    let results_body = match &tab.query {
         QueryState::Running(_) => row()
             .key("query-loading")
             .gap(8.0)
@@ -478,15 +519,14 @@ fn query_pane(s: &State, k: &rune_kit::Kit) -> El {
 
 fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
     let mut table = Table::new(
-        |s: &State| &s.results_table,
-        |s: &mut State| &mut s.results_table,
-        |s: &State| match &s.query {
+        |s: &State| &s.current_tab().expect("state has an active tab").results_table,
+        |s: &mut State| &mut s.current_tab_mut().expect("state has an active tab").results_table,
+        |s: &State| match &s.current_tab().expect("state has an active tab").query {
             QueryState::Results(result) => result.rows.len(),
             _ => 0,
         },
         |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
-    )
-    .key("results-table");
+    );
     for (idx, column) in result.columns.iter().enumerate() {
         table = table.column(
             TableColumn::new(format!("col-{idx}"), column.name.clone()).label(column.name.clone()),
@@ -494,7 +534,7 @@ fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
     }
     table
         .cell(|s: &State, row_idx, column_id| {
-            let QueryState::Results(result) = &s.query else {
+            let QueryState::Results(result) = &s.current_tab().expect("state has an active tab").query else {
                 return Cell::text("");
             };
             let Some(column_idx) = column_id

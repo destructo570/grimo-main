@@ -29,6 +29,7 @@ pub enum DbCommand {
         limit: u64,
     },
     Execute {
+        tab: u64,
         sql: String,
     },
 }
@@ -63,8 +64,8 @@ impl DbHandle {
         });
     }
 
-    pub fn execute(&self, sql: String) {
-        let _ = self.commands.send(DbCommand::Execute { sql });
+    pub fn execute(&self, tab: u64, sql: String) {
+        let _ = self.commands.send(DbCommand::Execute { tab, sql });
     }
 }
 
@@ -122,10 +123,10 @@ pub fn spawn_worker(
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
-                        Ok(DbCommand::Execute { sql }) => {
+                        Ok(DbCommand::Execute { tab, sql }) => {
                             let event = match execute_sql(&mut client, &thread_config, &sql) {
-                                Ok(result) => AppEvent::Query(QueryEvent::Finished(result)),
-                                Err(message) => AppEvent::Query(QueryEvent::Failed(message)),
+                                Ok(result) => AppEvent::Query(tab, QueryEvent::Finished(result)),
+                                Err(message) => AppEvent::Query(tab, QueryEvent::Failed(message)),
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }

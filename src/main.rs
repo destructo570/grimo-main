@@ -23,7 +23,7 @@ pub enum AppEvent {
     Conn(ConnEvent),
     Catalog(CatalogEvent),
     Browse(BrowseEvent),
-    Query(QueryEvent),
+    Query(u64, QueryEvent),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("connected-catalog", scene_connected_catalog),
     ("browsing", scene_browsing),
     ("query-results", scene_query_results),
+    ("tabs", scene_tabs),
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
@@ -122,6 +123,26 @@ impl ConnectionDraft {
     }
 }
 
+pub struct QueryTab {
+    pub id: u64,
+    pub title: String,
+    pub edit: TextEdit,
+    pub query: QueryState,
+    pub results_table: rune_kit::TableState,
+}
+
+impl QueryTab {
+    pub fn new_tab(id: u64) -> Self {
+        Self {
+            id,
+            title: format!("Query {id}"),
+            edit: TextEdit::default(),
+            query: QueryState::Idle,
+            results_table: new_results_table(id),
+        }
+    }
+}
+
 pub struct State {
     pub conns: Vec<ConnectionConfig>,
     pub selected: Option<ConnId>,
@@ -130,9 +151,9 @@ pub struct State {
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
     pub browse: BrowseState,
     pub browse_table: rune_kit::TableState,
-    pub query: QueryState,
-    pub query_edit: TextEdit,
-    pub results_table: rune_kit::TableState,
+    pub tabs: Vec<QueryTab>,
+    pub active_tab: Option<u64>,
+    pub next_tab_id: u64,
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub next_conn_id: u64,
@@ -140,6 +161,18 @@ pub struct State {
     pub events_rx: Receiver<AppEvent>,
     pub events_tx: Sender<AppEvent>,
     pub waker: Option<rune::Waker>,
+}
+
+impl State {
+    pub fn current_tab(&self) -> Option<&QueryTab> {
+        let id = self.active_tab?;
+        self.tabs.iter().find(|tab| tab.id == id)
+    }
+
+    pub fn current_tab_mut(&mut self) -> Option<&mut QueryTab> {
+        let id = self.active_tab?;
+        self.tabs.iter_mut().find(|tab| tab.id == id)
+    }
 }
 
 static NEXT_THROWAWAY_STORE: AtomicU64 = AtomicU64::new(0);
@@ -171,9 +204,9 @@ fn state_from(conns: Vec<ConnectionConfig>, store_path: PathBuf) -> State {
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
         browse: BrowseState::Hidden,
         browse_table: rune_kit::TableState::new().key("browse-table"),
-        query: QueryState::Idle,
-        query_edit: TextEdit::default(),
-        results_table: new_results_table(),
+        tabs: vec![QueryTab::new_tab(1)],
+        active_tab: Some(1),
+        next_tab_id: 2,
         db: None,
         dialog: None,
         next_conn_id,
@@ -224,7 +257,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             AppEvent::Conn(event) => step_conn(s, event),
             AppEvent::Catalog(event) => step_catalog(s, event),
             AppEvent::Browse(event) => step_browse(s, event),
-            AppEvent::Query(event) => step_query(s, event),
+            AppEvent::Query(tab, event) => step_query(s, tab, event),
         };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
@@ -236,7 +269,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
 fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     let before = s.conn.clone();
     let effects = s.conn.step(event);
-    apply_effects(s, effects);
+    apply_effects(s, effects, None);
     if !matches!(
         s.conn,
         ConnectionState::Connecting | ConnectionState::Connected(_)
@@ -263,34 +296,83 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
     } else if left_active {
         catalog_changed = step_catalog(s, CatalogEvent::Clear);
         browse_changed = step_browse(s, BrowseEvent::Close);
-        query_changed = step_query(s, QueryEvent::Clear);
-        s.results_table = new_results_table();
+        query_changed = clear_query_tabs(s);
     }
     s.conn != before || catalog_changed || browse_changed || query_changed
 }
 
-fn new_results_table() -> rune_kit::TableState {
-    rune_kit::TableState::new().key("results-table")
+fn new_results_table(tab: u64) -> rune_kit::TableState {
+    rune_kit::TableState::new().key(format!("results-table-{tab}"))
 }
 
-fn step_query(s: &mut State, event: QueryEvent) -> bool {
-    let before = s.query.clone();
-    let effects = s.query.step(event);
-    if s.query != before {
-        if matches!(s.query, QueryState::Results(_) | QueryState::Idle) {
-            s.results_table = new_results_table();
+fn step_query(s: &mut State, tab: u64, event: QueryEvent) -> bool {
+    let Some(index) = s.tabs.iter().position(|query_tab| query_tab.id == tab) else {
+        return false;
+    };
+    let before = s.tabs[index].query.clone();
+    let effects = s.tabs[index].query.step(event);
+    let changed = s.tabs[index].query != before;
+    if changed {
+        if matches!(
+            s.tabs[index].query,
+            QueryState::Results(_) | QueryState::Idle
+        ) {
+            s.tabs[index].results_table = new_results_table(tab);
         }
-        apply_effects(s, effects);
+        apply_effects(s, effects, Some(tab));
     }
-    s.query != before
+    changed
+}
+
+fn clear_query_tabs(s: &mut State) -> bool {
+    let ids: Vec<u64> = s.tabs.iter().map(|tab| tab.id).collect();
+    let mut changed = false;
+    for id in ids {
+        changed |= step_query(s, id, QueryEvent::Clear);
+        if let Some(tab) = s.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.results_table = new_results_table(id);
+        }
+    }
+    changed
 }
 
 pub fn run_query(s: &mut State) {
     if !matches!(s.conn, ConnectionState::Connected(_)) {
         return;
     }
-    let sql = s.query_edit.text.clone();
-    step_query(s, QueryEvent::Run(sql));
+    let Some(tab) = s.current_tab() else {
+        return;
+    };
+    let id = tab.id;
+    let sql = tab.edit.text.clone();
+    step_query(s, id, QueryEvent::Run(sql));
+}
+
+pub fn select_tab(s: &mut State, id: u64) {
+    if s.tabs.iter().any(|tab| tab.id == id) {
+        s.active_tab = Some(id);
+    }
+}
+
+pub fn new_query_tab(s: &mut State) {
+    let id = s.next_tab_id;
+    s.next_tab_id += 1;
+    s.tabs.push(QueryTab::new_tab(id));
+    s.active_tab = Some(id);
+}
+
+pub fn close_query_tab(s: &mut State, id: u64) {
+    if s.tabs.len() <= 1 {
+        return;
+    }
+    let Some(index) = s.tabs.iter().position(|tab| tab.id == id) else {
+        return;
+    };
+    s.tabs.remove(index);
+    if s.active_tab == Some(id) {
+        let next = index.min(s.tabs.len() - 1);
+        s.active_tab = Some(s.tabs[next].id);
+    }
 }
 
 pub const PAGE_SIZE: u64 = 20;
@@ -328,7 +410,9 @@ pub fn open_browse(s: &mut State, target: BrowseTarget, offset: u64) {
             .map(|column| column.name.clone());
         (columns, order_by)
     };
-    let _ = step_query(s, QueryEvent::Clear);
+    if let Some(id) = s.active_tab {
+        let _ = step_query(s, id, QueryEvent::Clear);
+    }
     if !step_browse(s, BrowseEvent::Open(target.clone(), offset)) {
         return;
     }
@@ -408,7 +492,7 @@ fn build_schema_tree(catalog: &Catalog) -> rune_kit::TreeModel<SchemaNode> {
     tree
 }
 
-fn apply_effects(s: &mut State, effects: Effects) {
+fn apply_effects(s: &mut State, effects: Effects, tab: Option<u64>) {
     let Effects { actions, log: _ } = effects;
     for action in actions {
         match action {
@@ -425,8 +509,8 @@ fn apply_effects(s: &mut State, effects: Effects) {
                 }
             }
             Action::Execute(sql) => {
-                if let Some(handle) = s.db.as_ref() {
-                    handle.execute(sql);
+                if let (Some(tab), Some(handle)) = (tab, s.db.as_ref()) {
+                    handle.execute(tab, sql);
                 }
             }
         }
@@ -651,8 +735,9 @@ fn scene_browsing(s: &mut State) {
 
 fn scene_query_results(s: &mut State) {
     scene_connected(s);
-    s.query_edit = TextEdit::new("SELECT id, name FROM users ORDER BY id");
-    s.query = QueryState::Results(QueryResult::from_parts(
+    let tab = s.current_tab_mut().expect("state starts with one tab");
+    tab.edit = TextEdit::new("SELECT id, name FROM users ORDER BY id");
+    tab.query = QueryState::Results(QueryResult::from_parts(
         vec![
             ResultColumn {
                 name: "id".into(),
@@ -670,6 +755,42 @@ fn scene_query_results(s: &mut State) {
         ],
         3,
         12.3,
+    ));
+}
+
+fn scene_tabs(s: &mut State) {
+    scene_connected(s);
+    let first = s.current_tab_mut().expect("state starts with one tab");
+    first.edit = TextEdit::new("SELECT id, name FROM users ORDER BY id");
+    first.query = QueryState::Results(QueryResult::from_parts(
+        vec![
+            ResultColumn {
+                name: "id".into(),
+                type_name: "int4".into(),
+            },
+            ResultColumn {
+                name: "name".into(),
+                type_name: "text".into(),
+            },
+        ],
+        vec![
+            vec![SqlValue::Int(1), SqlValue::Text("ada".into())],
+            vec![SqlValue::Int(2), SqlValue::Text("grace".into())],
+        ],
+        2,
+        3.5,
+    ));
+    new_query_tab(s);
+    let second = s.current_tab_mut().expect("new tab is active");
+    second.edit = TextEdit::new("SELECT count(*) AS users FROM users");
+    second.query = QueryState::Results(QueryResult::from_parts(
+        vec![ResultColumn {
+            name: "users".into(),
+            type_name: "int8".into(),
+        }],
+        vec![vec![SqlValue::Int(2)]],
+        1,
+        1.2,
     ));
 }
 
@@ -945,17 +1066,23 @@ mod tests {
         }
     }
 
+    fn active_query(rt: &Runtime<State>) -> &QueryState {
+        &rt.state.current_tab().expect("active tab").query
+    }
+
     fn wait_query_settled(rt: &mut Runtime<State>) -> QueryState {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            match &rt.state.query {
-                QueryState::Results(_) | QueryState::Error(_) => return rt.state.query.clone(),
+            match active_query(rt) {
+                QueryState::Results(_) | QueryState::Error(_) => {
+                    return active_query(rt).clone();
+                }
                 _ => {}
             }
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for query, state {:?}",
-                rt.state.query
+                active_query(rt)
             );
             std::thread::sleep(Duration::from_millis(10));
             rt.frame(1.0 / 60.0);
@@ -1583,7 +1710,7 @@ mod tests {
         type_into(&mut rt, "query-editor", "SELECT 1 AS one, 'alpha' AS t");
         click_key(&mut rt, "run-query");
         let QueryState::Results(result) = wait_query_settled(&mut rt) else {
-            panic!("expected query results, got {:?}", rt.state.query);
+            panic!("expected query results, got {:?}", active_query(&rt));
         };
         assert_eq!(result.columns.len(), 2);
         assert_eq!(result.columns[0].name, "one");
@@ -1594,7 +1721,7 @@ mod tests {
         );
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.find("results-table").is_some(),
+            rt.find("results-table-1").is_some(),
             "results grid should mount"
         );
         assert!(
@@ -1613,7 +1740,7 @@ mod tests {
         type_into(&mut rt, "query-editor", "SELECT 1 AS one WHERE false");
         click_key(&mut rt, "run-query");
         let QueryState::Results(result) = wait_query_settled(&mut rt) else {
-            panic!("expected query results, got {:?}", rt.state.query);
+            panic!("expected query results, got {:?}", active_query(&rt));
         };
         assert_eq!(
             result.columns,
@@ -1635,7 +1762,7 @@ mod tests {
         type_into(&mut rt, "query-editor", "SELECT nosuchcolumn");
         click_key(&mut rt, "run-query");
         let QueryState::Error(message) = wait_query_settled(&mut rt) else {
-            panic!("expected query error, got {:?}", rt.state.query);
+            panic!("expected query error, got {:?}", active_query(&rt));
         };
         assert!(
             message.contains("nosuchcolumn"),
@@ -1658,7 +1785,7 @@ mod tests {
         let QueryState::Results(result) = wait_query_settled(&mut rt) else {
             panic!(
                 "expected query results after error, got {:?}",
-                rt.state.query
+                active_query(&rt)
             );
         };
         assert_eq!(result.rows, vec![vec![SqlValue::Int(7)]]);
@@ -1689,7 +1816,7 @@ mod tests {
         );
         click_key(&mut rt, "run-query");
         let QueryState::Results(result) = wait_query_settled(&mut rt) else {
-            panic!("expected insert results, got {:?}", rt.state.query);
+            panic!("expected insert results, got {:?}", active_query(&rt));
         };
         assert_eq!(result.rows_affected, 1);
         assert!(result.columns.is_empty());
@@ -1705,7 +1832,7 @@ mod tests {
         replace_into(&mut rt, "query-editor", "DROP TABLE grimo_query_dml");
         click_key(&mut rt, "run-query");
         let QueryState::Results(result) = wait_query_settled(&mut rt) else {
-            panic!("expected drop results, got {:?}", rt.state.query);
+            panic!("expected drop results, got {:?}", active_query(&rt));
         };
         assert!(result.columns.is_empty());
         assert!(result.rows.is_empty());
@@ -1724,8 +1851,119 @@ mod tests {
     }
 
     #[test]
+    fn live_two_tabs_preserve_editor_and_results() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        click_key(&mut rt, "new-tab");
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert_eq!(rt.state.active_tab, Some(2));
+        type_into(&mut rt, "query-editor", "SELECT 21 AS answer");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected tab 2 results, got {:?}", active_query(&rt));
+        };
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(21)]]);
+
+        click_key(&mut rt, "t-1");
+        assert_eq!(rt.state.active_tab, Some(1));
+        type_into(&mut rt, "query-editor", "SELECT 1 AS one");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!("expected tab 1 results, got {:?}", active_query(&rt));
+        };
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(1)]]);
+
+        click_key(&mut rt, "t-2");
+        assert_eq!(rt.state.active_tab, Some(2));
+        let tab = rt.state.current_tab().expect("tab 2 active");
+        assert_eq!(tab.edit.text, "SELECT 21 AS answer");
+        let QueryState::Results(result) = &tab.query else {
+            panic!("expected preserved tab 2 results, got {:?}", tab.query);
+        };
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(21)]]);
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
+    fn close_tab_keeps_neighbor_active() {
+        let mut state = State::default();
+        scene_connected(&mut state);
+        let mut rt = test_runtime(state);
+        click_key(&mut rt, "new-tab");
+        click_key(&mut rt, "new-tab");
+        assert_eq!(rt.state.tabs.len(), 3);
+        assert_eq!(rt.state.active_tab, Some(3));
+        click_key(&mut rt, "t-2");
+        assert_eq!(rt.state.active_tab, Some(2));
+        let middle = rt
+            .state
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == 2)
+            .expect("middle tab exists");
+        middle.query = QueryState::Results(QueryResult::from_parts(
+            Vec::new(),
+            Vec::new(),
+            1,
+            1.0,
+        ));
+        rt.frame(1.0 / 60.0);
+
+        click_key(&mut rt, "close-tab");
+        assert_eq!(rt.state.tabs.len(), 2);
+        assert!(rt.state.tabs.iter().all(|tab| tab.id != 2));
+        assert_eq!(
+            rt.state.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        assert_eq!(rt.state.active_tab, Some(3));
+        assert!(matches!(
+            rt.state.current_tab().expect("neighbor active").query,
+            QueryState::Idle
+        ));
+    }
+
+    #[test]
+    fn late_reply_for_closed_tab_is_dropped() {
+        let mut rt = test_runtime(State::default());
+        connect_live(&mut rt);
+        click_key(&mut rt, "new-tab");
+        assert_eq!(rt.state.active_tab, Some(2));
+        type_into(&mut rt, "query-editor", "SELECT pg_sleep(0.3), 42 AS answer");
+        click_key(&mut rt, "run-query");
+        assert!(matches!(active_query(&rt), QueryState::Running(_)));
+
+        click_key(&mut rt, "close-tab");
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.active_tab, Some(1));
+        std::thread::sleep(Duration::from_millis(600));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(rt.state.tabs.len(), 1);
+        assert_eq!(rt.state.active_tab, Some(1));
+        assert!(matches!(active_query(&rt), QueryState::Idle));
+
+        type_into(&mut rt, "query-editor", "SELECT 5 AS five");
+        click_key(&mut rt, "run-query");
+        let QueryState::Results(result) = wait_query_settled(&mut rt) else {
+            panic!(
+                "expected query results after dropping late reply, got {:?}",
+                active_query(&rt)
+            );
+        };
+        assert_eq!(result.rows, vec![vec![SqlValue::Int(5)]]);
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+    }
+
+    #[test]
     fn accessibility_audit_passes_in_every_scene() {
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));
+        assert!(SCENES.iter().any(|(name, _)| *name == "tabs"));
         for (name, apply) in SCENES {
             let mut state = State::default();
             apply(&mut state);
