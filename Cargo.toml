@@ -1,0 +1,18 @@
+[package]
+name = "rune-boilerplate"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+hot = ["rune/hot"]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "ff611433f2dd67b660a38bca3655eb675038581e" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "ff611433f2dd67b660a38bca3655eb675038581e" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "ff611433f2dd67b660a38bca3655eb675038581e" }
+
+
+[profile.rune-hot]
+inherits = "dev"
+debug = 0
+incremental = true

@@ -1,0 +1,10 @@
+[dev]
+patch = ["src/view.rs", "src/ui/**/*.rs"]
+features = []
+bin = "rune-boilerplate"
+
+[bundle]
+name = "Rune Boilerplate"
+id = "dev.rune.boilerplate"
+version = "0.1.0"
+copyright = "Copyright (c) 2026 Vishal"
