@@ -1,18 +1,29 @@
 //! Persistent worker-thread database executor.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufReader;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
 
+use postgres::config::SslMode as PgSslMode;
 use postgres::{Client, NoTls};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{
+    WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::AppEvent;
 use crate::model::{
     Auth, BrowseEvent, BrowsePage, BrowseTarget, Catalog, CatalogEvent, ColumnEntry, ConnEvent,
     ConnectionConfig, ConnectionInfo, EditAction, EditOutcome, QueryEvent, QueryResult,
-    SchemaEntry, SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
+    SchemaEntry, SslMode, SqlValue, TableEntry, TableKind, columns_from_statement, rows_from_pg,
 };
 
 const CATALOG_RELATIONS_SQL: &str = "SELECT n.nspname AS schema, c.relname AS name, c.relkind::text AS relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','v') AND n.nspname NOT IN ('pg_catalog','information_schema') AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2";
@@ -647,10 +658,207 @@ fn build_catalog(relations: &[postgres::Row], columns: &[postgres::Row]) -> Cata
     catalog
 }
 
-fn connect_worker_client(config: &ConnectionConfig) -> Result<(Client, ConnectionInfo), ConnEvent> {
+enum TlsPlan {
+    Disable,
+    Prefer(MakeRustlsConnect),
+    Require(MakeRustlsConnect),
+    VerifyFull(MakeRustlsConnect),
+}
+
+/// libpq "require" semantics: encrypt the session without checking the server certificate.
+#[derive(Debug)]
+struct AcceptAnyServerCert {
+    schemes: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for AcceptAnyServerCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.schemes)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.schemes)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.schemes.supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn unverified_client_config() -> Result<ClientConfig, String> {
+    let provider = crypto_provider();
+    let verifier = Arc::new(AcceptAnyServerCert {
+        schemes: provider.signature_verification_algorithms,
+    });
+    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| redact_tls_error(&err))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Ok(config)
+}
+
+fn verified_client_config(ca_bundle: Option<&str>) -> Result<ClientConfig, String> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    if !native.certs.is_empty() {
+        roots.add_parsable_certificates(native.certs);
+    }
+    if roots.is_empty() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    if let Some(bundle) = ca_bundle.filter(|path| !path.is_empty()) {
+        add_ca_bundle(&mut roots, bundle)?;
+    }
+    let config = ClientConfig::builder_with_provider(Arc::new(crypto_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|err| redact_tls_error(&err))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
+fn add_ca_bundle(roots: &mut RootCertStore, path: &str) -> Result<(), String> {
+    let file = File::open(path).map_err(|err| format!("could not read CA bundle {path}: {err}"))?;
+    let mut reader = BufReader::new(file);
+    let mut added = 0usize;
+    for cert in rustls_pemfile::certs(&mut reader) {
+        let cert = cert.map_err(|err| format!("invalid CA bundle {path}: {err}"))?;
+        roots
+            .add(cert)
+            .map_err(|err| format!("invalid CA certificate in {path}: {err}"))?;
+        added += 1;
+    }
+    if added == 0 {
+        return Err(format!("no certificates found in CA bundle {path}"));
+    }
+    Ok(())
+}
+
+fn redact_tls_error(err: &rustls::Error) -> String {
+    format!("invalid TLS configuration: {err}")
+}
+
+fn ca_bundle_from_env() -> Option<String> {
+    std::env::var("GRIMO_CA_BUNDLE")
+        .ok()
+        .filter(|path| !path.is_empty())
+}
+
+fn make_tls(config: &ConnectionConfig) -> Result<TlsPlan, String> {
+    make_tls_with_bundle(config, ca_bundle_from_env().as_deref())
+}
+
+fn make_tls_with_bundle(
+    config: &ConnectionConfig,
+    ca_bundle: Option<&str>,
+) -> Result<TlsPlan, String> {
+    match config.ssl {
+        SslMode::Disable => Ok(TlsPlan::Disable),
+        SslMode::Prefer => Ok(TlsPlan::Prefer(MakeRustlsConnect::new(
+            unverified_client_config()?,
+        ))),
+        SslMode::Require => Ok(TlsPlan::Require(MakeRustlsConnect::new(
+            unverified_client_config()?,
+        ))),
+        SslMode::VerifyFull => Ok(TlsPlan::VerifyFull(MakeRustlsConnect::new(
+            verified_client_config(ca_bundle)?,
+        ))),
+    }
+}
+
+fn pg_config(
+    config: &ConnectionConfig,
+    ssl_mode: PgSslMode,
+) -> Result<postgres::Config, String> {
+    let url = config.url();
+    let base = url
+        .split_once("?sslmode=")
+        .map(|(base, _)| base)
+        .unwrap_or(url.as_str());
+    let mut pg = base
+        .parse::<postgres::Config>()
+        .map_err(|err| redact_credentials(&err.to_string(), config))?;
+    pg.ssl_mode(ssl_mode);
+    Ok(pg)
+}
+
+fn connect_with_plan(config: &ConnectionConfig, plan: TlsPlan) -> Result<Client, String> {
+    match plan {
+        TlsPlan::Disable => {
+            let pg = pg_config(config, PgSslMode::Disable)?;
+            pg.connect(NoTls).map_err(|err| redact_error(&err, config))
+        }
+        TlsPlan::Require(connector) | TlsPlan::VerifyFull(connector) => {
+            let pg = pg_config(config, PgSslMode::Require)?;
+            pg.connect(connector).map_err(|err| redact_error(&err, config))
+        }
+        TlsPlan::Prefer(connector) => {
+            let pg = pg_config(config, PgSslMode::Require)?;
+            match pg.connect(connector) {
+                Ok(client) => Ok(client),
+                Err(tls_err) if tls_err.as_db_error().is_some() => {
+                    Err(redact_error(&tls_err, config))
+                }
+                Err(_) => {
+                    let plain = pg_config(config, PgSslMode::Disable)?;
+                    plain
+                        .connect(NoTls)
+                        .map_err(|err| redact_error(&err, config))
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn connect_worker_client(
+    config: &ConnectionConfig,
+) -> Result<(Client, ConnectionInfo), ConnEvent> {
+    connect_worker_client_planned(config, make_tls(config))
+}
+
+#[cfg(test)]
+pub(crate) fn connect_worker_client_with_bundle(
+    config: &ConnectionConfig,
+    ca_bundle: Option<&str>,
+) -> Result<(Client, ConnectionInfo), ConnEvent> {
+    connect_worker_client_planned(config, make_tls_with_bundle(config, ca_bundle))
+}
+
+fn connect_worker_client_planned(
+    config: &ConnectionConfig,
+    plan: Result<TlsPlan, String>,
+) -> Result<(Client, ConnectionInfo), ConnEvent> {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let mut client = Client::connect(&config.url(), NoTls)
-            .map_err(|err| redact_credentials(&err.to_string(), config))?;
+        let plan = plan.map_err(|err| redact_credentials(&err, config))?;
+        let mut client = connect_with_plan(config, plan)?;
         let row = client
             .query_one("SELECT version()", &[])
             .map_err(|err| redact_credentials(&err.to_string(), config))?;

@@ -5104,6 +5104,115 @@ mod tests {
         }
     }
 
+    const DEFAULT_CA_BUNDLE: &str =
+        concat!(env!("CARGO_MANIFEST_DIR"), "/target/grimo-tls/ca.pem");
+
+    fn ca_bundle_path() -> String {
+        std::env::var("GRIMO_CA_BUNDLE")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| DEFAULT_CA_BUNDLE.to_string())
+    }
+
+    fn ssl_test_config(ssl: SslMode) -> ConnectionConfig {
+        ConnectionConfig {
+            id: ConnId(42),
+            name: "SSL test".into(),
+            host: "localhost".into(),
+            port: 5435,
+            user: "grimo".into(),
+            auth: Auth::Password("grimo-test".into()),
+            database: "grimo_ssl".into(),
+            ssl,
+            tunnel: None,
+            group: None,
+        }
+    }
+
+    fn connect_and_read_ssl(config: &ConnectionConfig) -> bool {
+        connect_and_read_ssl_with_bundle(config, Some(&ca_bundle_path()))
+            .expect("SSL test connection should succeed")
+    }
+
+    fn connect_and_read_ssl_with_bundle(
+        config: &ConnectionConfig,
+        ca_bundle: Option<&str>,
+    ) -> Result<bool, String> {
+        let (mut client, info) = match exec::connect_worker_client_with_bundle(config, ca_bundle) {
+            Ok(connected) => connected,
+            Err(ConnEvent::Failed(message)) => return Err(message),
+            Err(other) => panic!("unexpected connect event: {other:?}"),
+        };
+        assert!(
+            info.server_version.contains("PostgreSQL"),
+            "unexpected server version: {}",
+            info.server_version
+        );
+        let tls = client
+            .query_one(
+                "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+                &[],
+            )
+            .expect("query pg_stat_ssl")
+            .get(0);
+        Ok(tls)
+    }
+
+    #[test]
+    fn verify_full_with_ca_bundle_uses_tls() {
+        let config = ssl_test_config(SslMode::VerifyFull);
+        assert!(
+            connect_and_read_ssl(&config),
+            "VerifyFull with the test CA bundle must negotiate TLS"
+        );
+    }
+
+    #[test]
+    fn verify_full_without_ca_bundle_fails_cleanly() {
+        let config = ssl_test_config(SslMode::VerifyFull);
+        let message = match connect_and_read_ssl_with_bundle(&config, None) {
+            Err(message) => message,
+            Ok(_) => panic!("VerifyFull without the test CA bundle must fail"),
+        };
+        assert!(!message.is_empty(), "failure should explain itself");
+        assert!(
+            !message.contains("grimo-test"),
+            "credentials leaked: {message}"
+        );
+        assert!(
+            !message.contains("postgres://"),
+            "connection URL leaked: {message}"
+        );
+    }
+
+    #[test]
+    fn require_uses_tls_without_certificate_verification() {
+        let config = ssl_test_config(SslMode::Require);
+        assert!(
+            connect_and_read_ssl(&config),
+            "Require must negotiate TLS even without a trusted CA"
+        );
+    }
+
+    #[test]
+    fn prefer_uses_tls_when_server_supports_it() {
+        let config = ssl_test_config(SslMode::Prefer);
+        assert!(
+            connect_and_read_ssl(&config),
+            "Prefer should negotiate TLS against an SSL-enabled server"
+        );
+    }
+
+    #[test]
+    fn disable_connects_over_plaintext_to_ssl_server() {
+        let config = ssl_test_config(SslMode::Disable);
+        let tls = connect_and_read_ssl(&config);
+        assert!(
+            !tls,
+            "Disable must remain plaintext even when the server has ssl=on"
+        );
+    }
+
     #[test]
     fn accessibility_audit_passes_in_every_scene() {
         assert!(SCENES.iter().any(|(name, _)| *name == "grouped"));
