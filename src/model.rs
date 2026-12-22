@@ -120,6 +120,7 @@ pub enum Action {
     Connect(ConnectionConfig),
     Disconnect,
     Execute(String),
+    Cancel,
 }
 
 impl Effects {
@@ -702,6 +703,7 @@ pub enum QueryEvent {
     Run(String),
     Finished(QueryResult),
     Failed(String),
+    Cancel,
     Clear,
 }
 
@@ -725,7 +727,9 @@ impl QueryState {
                     *self = QueryState::Running(sql.clone());
                     Effects::send(Action::Execute(sql))
                 }
-                E::Finished(_) | E::Failed(_) | E::Clear => Effects::ignored(state, event_name),
+                E::Finished(_) | E::Failed(_) | E::Cancel | E::Clear => {
+                    Effects::ignored(state, event_name)
+                }
             },
             QueryState::Running(_) => match event {
                 E::Finished(result) => {
@@ -735,6 +739,10 @@ impl QueryState {
                 E::Failed(message) => {
                     *self = QueryState::Error(message);
                     Effects::quiet()
+                }
+                E::Cancel => {
+                    *self = QueryState::Idle;
+                    Effects::send(Action::Cancel)
                 }
                 E::Run(_) | E::Clear => Effects::ignored(state, event_name),
             },
@@ -747,7 +755,9 @@ impl QueryState {
                     *self = QueryState::Idle;
                     Effects::quiet()
                 }
-                E::Finished(_) | E::Failed(_) => Effects::ignored(state, event_name),
+                E::Finished(_) | E::Failed(_) | E::Cancel => {
+                    Effects::ignored(state, event_name)
+                }
             },
             QueryState::Error(_) => match event {
                 E::Run(sql) => {
@@ -758,7 +768,9 @@ impl QueryState {
                     *self = QueryState::Idle;
                     Effects::quiet()
                 }
-                E::Finished(_) | E::Failed(_) => Effects::ignored(state, event_name),
+                E::Finished(_) | E::Failed(_) | E::Cancel => {
+                    Effects::ignored(state, event_name)
+                }
             },
         }
     }
@@ -770,6 +782,7 @@ impl QueryEvent {
             QueryEvent::Run(_) => "Run",
             QueryEvent::Finished(_) => "Finished",
             QueryEvent::Failed(_) => "Failed",
+            QueryEvent::Cancel => "Cancel",
             QueryEvent::Clear => "Clear",
         }
     }
@@ -1196,6 +1209,33 @@ mod tests {
             &mut QueryState::Error("boom".into()),
             QueryEvent::Failed("again".into()),
             "Error + Failed",
+        );
+    }
+
+    #[test]
+    fn query_cancel_transitions() {
+        let sql = "SELECT pg_sleep(5)".to_string();
+        let result = sample_result();
+
+        let mut state = QueryState::Running(sql.clone());
+        let effects = state.step(QueryEvent::Cancel);
+        assert_eq!(state, QueryState::Idle);
+        assert_eq!(effects.actions, vec![Action::Cancel]);
+
+        assert_query_ignored(
+            &mut QueryState::Idle,
+            QueryEvent::Cancel,
+            "Idle + Cancel",
+        );
+        assert_query_ignored(
+            &mut QueryState::Results(result.clone()),
+            QueryEvent::Cancel,
+            "Results + Cancel",
+        );
+        assert_query_ignored(
+            &mut QueryState::Error("boom".into()),
+            QueryEvent::Cancel,
+            "Error + Cancel",
         );
     }
 

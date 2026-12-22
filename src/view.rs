@@ -1163,6 +1163,15 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 .build(k)
                 .key("save-query"),
         );
+    if running {
+        toolbar = toolbar.child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut State| crate::cancel_query(s))
+                .build(k)
+                .key("cancel-query"),
+        );
+    }
     if !(matches!(tab.query, QueryState::Idle)
         && matches!(s.browse, BrowseState::Loaded(_, _, _)))
     {

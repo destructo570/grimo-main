@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use postgres::config::SslMode as PgSslMode;
-use postgres::{Client, NoTls};
+use postgres::{CancelToken, Client, NoTls};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{
     WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
@@ -47,6 +47,7 @@ pub enum DbCommand {
     },
     Execute {
         tab: u64,
+        generation: u64,
         sql: String,
     },
     ApplyEdits {
@@ -63,6 +64,8 @@ pub enum DbCommand {
 
 pub struct DbHandle {
     commands: Sender<DbCommand>,
+    cancel_token: Arc<Mutex<Option<CancelToken>>>,
+    config: ConnectionConfig,
 }
 
 impl DbHandle {
@@ -91,8 +94,24 @@ impl DbHandle {
         });
     }
 
-    pub fn execute(&self, tab: u64, sql: String) {
-        let _ = self.commands.send(DbCommand::Execute { tab, sql });
+    pub fn execute(&self, tab: u64, generation: u64, sql: String) {
+        let _ = self
+            .commands
+            .send(DbCommand::Execute { tab, generation, sql });
+    }
+
+    /// Asks the server to cancel the in-flight query without blocking the UI.
+    pub fn cancel(&self) {
+        let slot = Arc::clone(&self.cancel_token);
+        let config = self.config.clone();
+        thread::spawn(move || {
+            let token = match slot.lock() {
+                Ok(guard) => guard.clone(),
+                Err(_) => return,
+            };
+            let Some(token) = token else { return };
+            let _ = cancel_with_token(&token, &config);
+        });
     }
 
     pub fn apply_edits(
@@ -129,6 +148,8 @@ pub fn spawn_worker(
     waker: Option<rune::Waker>,
 ) -> DbHandle {
     let (commands_tx, commands_rx) = mpsc::channel();
+    let cancel_token: Arc<Mutex<Option<CancelToken>>> = Arc::new(Mutex::new(None));
+    let thread_cancel = Arc::clone(&cancel_token);
     let thread_events = events.clone();
     let thread_config = config.clone();
     let thread_waker = waker.clone();
@@ -137,6 +158,9 @@ pub fn spawn_worker(
         .spawn(move || match connect_worker_client(&thread_config) {
             Ok((mut client, info, tunnel)) => {
                 let _tunnel = tunnel;
+                if let Ok(mut slot) = thread_cancel.lock() {
+                    *slot = Some(client.cancel_token());
+                }
                 send_event(
                     &thread_events,
                     AppEvent::Conn(ConnEvent::Connected(info)),
@@ -179,10 +203,18 @@ pub fn spawn_worker(
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
-                        Ok(DbCommand::Execute { tab, sql }) => {
+                        Ok(DbCommand::Execute {
+                            tab,
+                            generation,
+                            sql,
+                        }) => {
                             let event = match execute_sql(&mut client, &thread_config, &sql) {
-                                Ok(result) => AppEvent::Query(tab, QueryEvent::Finished(result)),
-                                Err(message) => AppEvent::Query(tab, QueryEvent::Failed(message)),
+                                Ok(result) => {
+                                    AppEvent::Query(tab, generation, QueryEvent::Finished(result))
+                                }
+                                Err(message) => {
+                                    AppEvent::Query(tab, generation, QueryEvent::Failed(message))
+                                }
                             };
                             send_event(&thread_events, event, &thread_waker);
                         }
@@ -234,6 +266,8 @@ pub fn spawn_worker(
     }
     DbHandle {
         commands: commands_tx,
+        cancel_token,
+        config,
     }
 }
 
@@ -898,6 +932,32 @@ fn connect_with_plan(
                 }
             }
         }
+    }
+}
+
+fn cancel_with_token(token: &CancelToken, config: &ConnectionConfig) -> Result<(), String> {
+    let outcome = catch_unwind(AssertUnwindSafe(|| match config.ssl {
+        SslMode::Disable => token
+            .cancel_query(NoTls)
+            .map_err(|err| redact_error(&err, config)),
+        SslMode::Prefer | SslMode::Require => {
+            let connector = MakeRustlsConnect::new(unverified_client_config()?);
+            token
+                .cancel_query(connector)
+                .map_err(|err| redact_error(&err, config))
+        }
+        SslMode::VerifyFull => {
+            let connector = MakeRustlsConnect::new(verified_client_config(
+                ca_bundle_from_env().as_deref(),
+            )?);
+            token
+                .cancel_query(connector)
+                .map_err(|err| redact_error(&err, config))
+        }
+    }));
+    match outcome {
+        Ok(result) => result,
+        Err(_) => Err("cancel worker panicked".into()),
     }
 }
 
