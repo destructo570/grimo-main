@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod model;
 mod view;
 
 use rune::AppSpec;
