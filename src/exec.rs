@@ -37,6 +37,11 @@ pub enum DbCommand {
         pk_column: String,
         edits: Vec<EditAction>,
     },
+    ImportCsv {
+        target: BrowseTarget,
+        columns: Vec<String>,
+        rows: Vec<Vec<SqlValue>>,
+    },
 }
 
 pub struct DbHandle {
@@ -83,6 +88,19 @@ impl DbHandle {
             target,
             pk_column,
             edits,
+        });
+    }
+
+    pub fn import_csv(
+        &self,
+        target: BrowseTarget,
+        columns: Vec<String>,
+        rows: Vec<Vec<SqlValue>>,
+    ) {
+        let _ = self.commands.send(DbCommand::ImportCsv {
+            target,
+            columns,
+            rows,
         });
     }
 }
@@ -163,6 +181,19 @@ pub fn spawn_worker(
                             send_event(
                                 &thread_events,
                                 AppEvent::Edit(outcome),
+                                &thread_waker,
+                            );
+                        }
+                        Ok(DbCommand::ImportCsv {
+                            target,
+                            columns,
+                            rows,
+                        }) => {
+                            let outcome =
+                                import_csv(&mut client, &thread_config, &target, &columns, &rows);
+                            send_event(
+                                &thread_events,
+                                AppEvent::Import(outcome),
                                 &thread_waker,
                             );
                         }
@@ -478,6 +509,93 @@ fn apply_edits(
         Err(_) => EditOutcome::Applied {
             committed: 0,
             failed: Some("edit worker panicked".into()),
+        },
+    }
+}
+
+fn import_csv(
+    client: &mut Client,
+    config: &ConnectionConfig,
+    target: &BrowseTarget,
+    columns: &[String],
+    rows: &[Vec<SqlValue>],
+) -> EditOutcome {
+    let outcome = catch_unwind(AssertUnwindSafe(|| -> EditOutcome {
+        if columns.is_empty() {
+            return EditOutcome::Applied {
+                committed: 0,
+                failed: Some("no columns to import".into()),
+            };
+        }
+        let relation = format!(
+            "{}.{}",
+            quote_ident(&target.schema),
+            quote_ident(&target.name)
+        );
+        let column_list = columns
+            .iter()
+            .map(|column| quote_ident(column))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = (1..=columns.len())
+            .map(|index| format!("${index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!("INSERT INTO {relation} ({column_list}) VALUES ({placeholders})");
+        let mut tx = match client.transaction() {
+            Ok(tx) => tx,
+            Err(err) => {
+                return EditOutcome::Applied {
+                    committed: 0,
+                    failed: Some(redact_error(&err, config)),
+                };
+            }
+        };
+        let mut committed = 0usize;
+        for (index, row) in rows.iter().enumerate() {
+            if row.len() != columns.len() {
+                let _ = tx.rollback();
+                return EditOutcome::Applied {
+                    committed: 0,
+                    failed: Some(format!(
+                        "row {}: expected {} values, got {}",
+                        index + 1,
+                        columns.len(),
+                        row.len()
+                    )),
+                };
+            }
+            let params: Vec<SqlParam> = row.iter().map(SqlParam::new).collect();
+            let refs: Vec<&(dyn postgres::types::ToSql + Sync)> =
+                params.iter().map(|param| param.as_sql()).collect();
+            match tx.execute(sql.as_str(), &refs) {
+                Ok(_) => committed += 1,
+                Err(err) => {
+                    let message = format!("row {}: {}", index + 1, redact_error(&err, config));
+                    let _ = tx.rollback();
+                    return EditOutcome::Applied {
+                        committed: 0,
+                        failed: Some(message),
+                    };
+                }
+            }
+        }
+        match tx.commit() {
+            Ok(()) => EditOutcome::Applied {
+                committed,
+                failed: None,
+            },
+            Err(err) => EditOutcome::Applied {
+                committed: 0,
+                failed: Some(redact_error(&err, config)),
+            },
+        }
+    }));
+    match outcome {
+        Ok(outcome) => outcome,
+        Err(_) => EditOutcome::Applied {
+            committed: 0,
+            failed: Some("import worker panicked".into()),
         },
     }
 }

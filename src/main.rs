@@ -2,6 +2,7 @@
 
 mod exec;
 mod export;
+mod import;
 mod model;
 mod store;
 mod view;
@@ -28,6 +29,7 @@ pub enum AppEvent {
     Browse(BrowseEvent),
     Query(u64, QueryEvent),
     Edit(EditOutcome),
+    Import(EditOutcome),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,6 +65,7 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("export-dialog", scene_export_dialog),
     ("history", scene_history),
     ("saved", scene_saved),
+    ("import", scene_import),
 ];
 
 pub struct ConnectionDraft {
@@ -155,6 +158,29 @@ pub struct ExportDialogState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportStatus {
+    Success(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportMenu {
+    Delimiter,
+    Target,
+}
+
+pub struct ImportDialogState {
+    pub path: TextEdit,
+    pub delimiter: Option<u8>,
+    pub target: Option<BrowseTarget>,
+    pub preview: Option<import::CsvPreview>,
+    pub status: Option<ImportStatus>,
+    pub open_menu: Option<ImportMenu>,
+    pub table: rune_kit::TableState,
+    pub preview_input: Option<(String, Option<u8>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompletionState {
     Hidden,
     Open {
@@ -210,6 +236,7 @@ pub struct State {
     pub db: Option<exec::DbHandle>,
     pub dialog: Option<ConnectionDraft>,
     pub export_dialog: Option<ExportDialogState>,
+    pub import_dialog: Option<ImportDialogState>,
     pub history: Vec<HistoryEntry>,
     pub saved: Vec<SavedQuery>,
     pub history_table: rune_kit::TableState,
@@ -297,6 +324,7 @@ fn state_from(
         db: None,
         dialog: None,
         export_dialog: None,
+        import_dialog: None,
         history,
         saved,
         history_table: rune_kit::TableState::new().key("history-table"),
@@ -381,6 +409,7 @@ fn setup(s: &mut State, waker: rune::Waker) {
 }
 
 pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    sync_import_preview(s);
     let mut changed = false;
     while let Ok(event) = s.events_rx.try_recv() {
         changed |= match event {
@@ -389,6 +418,7 @@ pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             AppEvent::Browse(event) => step_browse(s, event),
             AppEvent::Query(tab, event) => step_query(s, tab, event),
             AppEvent::Edit(outcome) => step_edit(s, outcome),
+            AppEvent::Import(outcome) => step_import(s, outcome),
         };
     }
     if matches!(s.conn, ConnectionState::Connecting) {
@@ -433,6 +463,7 @@ fn step_conn(s: &mut State, event: ConnEvent) -> bool {
         s.cell_edit = TextEdit::default();
         s.pk_column.clear();
         s.export_dialog = None;
+        s.import_dialog = None;
         query_changed = clear_query_tabs(s);
     }
     s.conn != before || catalog_changed || browse_changed || query_changed
@@ -513,6 +544,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 }
 
 fn record_history(s: &mut State, sql: String, duration_ms: f64) {
+    let duration_us = (duration_ms.max(0.0) * 1000.0).round() as u64;
     let connection = match &s.conn {
         ConnectionState::Connected(info) => info.config.name.clone(),
         _ => s
@@ -529,7 +561,7 @@ fn record_history(s: &mut State, sql: String, duration_ms: f64) {
             sql,
             connection,
             executed_at: now_rfc3339_utc(),
-            duration_ms,
+            duration_us,
         },
     );
     s.history.truncate(store::HISTORY_LIMIT);
@@ -928,6 +960,41 @@ fn step_edit(s: &mut State, outcome: EditOutcome) -> bool {
                 let target = target.clone();
                 let offset = *offset;
                 open_browse(s, target, offset);
+            }
+            true
+        }
+    }
+}
+
+fn step_import(s: &mut State, outcome: EditOutcome) -> bool {
+    match outcome {
+        EditOutcome::Clean => false,
+        EditOutcome::Applied {
+            committed: _,
+            failed: Some(message),
+        } => {
+            if let Some(dialog) = s.import_dialog.as_mut() {
+                dialog.status = Some(ImportStatus::Error(message));
+            }
+            true
+        }
+        EditOutcome::Applied {
+            committed,
+            failed: None,
+        } => {
+            let target = s.import_dialog.as_ref().and_then(|dialog| dialog.target.clone());
+            if let Some(dialog) = s.import_dialog.as_mut() {
+                let message = match &target {
+                    Some(target) => format!(
+                        "Imported {committed} rows into {}.{}",
+                        target.schema, target.name
+                    ),
+                    None => format!("Imported {committed} rows"),
+                };
+                dialog.status = Some(ImportStatus::Success(message));
+            }
+            if let Some(target) = target {
+                open_browse(s, target, 0);
             }
             true
         }
@@ -1478,6 +1545,269 @@ pub fn close_export_dialog(s: &mut State) {
     s.export_dialog = None;
 }
 
+pub fn open_import_dialog(s: &mut State) {
+    let target = match &s.browse {
+        BrowseState::Loaded(target, _, _) if !s.pk_column.is_empty() => Some(target.clone()),
+        _ => None,
+    };
+    s.import_dialog = Some(ImportDialogState {
+        path: TextEdit::default(),
+        delimiter: None,
+        target,
+        preview: None,
+        status: None,
+        open_menu: None,
+        table: rune_kit::TableState::new().key("import-preview-table"),
+        preview_input: None,
+    });
+}
+
+pub fn close_import_dialog(s: &mut State) {
+    s.import_dialog = None;
+}
+
+pub fn toggle_import_delimiter_menu(s: &mut State) {
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.open_menu = if dialog.open_menu == Some(ImportMenu::Delimiter) {
+            None
+        } else {
+            Some(ImportMenu::Delimiter)
+        };
+    }
+}
+
+pub fn toggle_import_target_menu(s: &mut State) {
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.open_menu = if dialog.open_menu == Some(ImportMenu::Target) {
+            None
+        } else {
+            Some(ImportMenu::Target)
+        };
+    }
+}
+
+pub fn close_import_menus(s: &mut State) {
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.open_menu = None;
+    }
+}
+
+fn set_import_status(s: &mut State, status: ImportStatus) {
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.status = Some(status);
+    }
+}
+
+pub fn set_import_path(s: &mut State, path: String) {
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.path = TextEdit::new(path);
+    }
+    refresh_import_preview(s);
+}
+
+pub fn set_import_delimiter(s: &mut State, value: &str) {
+    let delimiter = match value {
+        "semicolon" => Some(b';'),
+        "tab" => Some(b'\t'),
+        _ => None,
+    };
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.delimiter = delimiter;
+        dialog.open_menu = None;
+    }
+    refresh_import_preview(s);
+}
+
+pub fn set_import_target(s: &mut State, value: &str) {
+    let target = {
+        let CatalogState::Loaded(catalog) = &s.catalog else {
+            return;
+        };
+        catalog
+            .iter()
+            .flat_map(|schema| {
+                schema
+                    .tables
+                    .iter()
+                    .map(move |table| (schema, table))
+            })
+            .find(|(schema, table)| {
+                table.kind == TableKind::Table
+                    && format!("{}.{}", schema.name, table.name) == value
+            })
+            .map(|(schema, table)| BrowseTarget {
+                schema: schema.name.clone(),
+                name: table.name.clone(),
+            })
+    };
+    let Some(target) = target else {
+        return;
+    };
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.target = Some(target);
+        dialog.open_menu = None;
+    }
+    refresh_import_preview(s);
+}
+
+fn sync_import_preview(s: &mut State) {
+    let Some(dialog) = s.import_dialog.as_ref() else {
+        return;
+    };
+    let input = (dialog.path.text.trim().to_string(), dialog.delimiter);
+    if dialog.preview_input.as_ref() == Some(&input) {
+        return;
+    }
+    refresh_import_preview(s);
+}
+
+pub fn refresh_import_preview(s: &mut State) {
+    let Some(dialog) = s.import_dialog.as_mut() else {
+        return;
+    };
+    let raw_path = dialog.path.text.trim().to_string();
+    let input = (raw_path.clone(), dialog.delimiter);
+    if raw_path.is_empty() {
+        dialog.preview = None;
+        dialog.status = None;
+        dialog.preview_input = Some(input);
+        return;
+    }
+    match import::read_csv(Path::new(&raw_path), dialog.delimiter) {
+        Ok(preview) => {
+            dialog.preview = Some(preview);
+            dialog.status = None;
+            dialog.preview_input = Some(input);
+        }
+        Err(message) => {
+            dialog.preview = None;
+            dialog.status = Some(ImportStatus::Error(message));
+            dialog.preview_input = Some(input);
+        }
+    }
+}
+
+pub fn run_import(s: &mut State) {
+    let Some((raw_path, delimiter, target, preview_columns)) = s.import_dialog.as_ref().map(|dialog| {
+        (
+            dialog.path.text.trim().to_string(),
+            dialog.delimiter,
+            dialog.target.clone(),
+            dialog.preview.as_ref().map(|preview| preview.columns.clone()),
+        )
+    }) else {
+        return;
+    };
+    if raw_path.is_empty() {
+        set_import_status(s, ImportStatus::Error("CSV file path is required".into()));
+        return;
+    }
+    let path = PathBuf::from(&raw_path);
+    if !path.is_file() {
+        set_import_status(s, ImportStatus::Error("CSV file not found".into()));
+        return;
+    }
+    let Some(target) = target else {
+        set_import_status(s, ImportStatus::Error("Choose a target table".into()));
+        return;
+    };
+    let table_columns: Vec<(String, String)> = {
+        let CatalogState::Loaded(catalog) = &s.catalog else {
+            set_import_status(s, ImportStatus::Error("Catalog is not loaded".into()));
+            return;
+        };
+        let Some(table) = catalog
+            .iter()
+            .find(|schema| schema.name == target.schema)
+            .and_then(|schema| {
+                schema
+                    .tables
+                    .iter()
+                    .find(|table| table.name == target.name && table.kind == TableKind::Table)
+            })
+        else {
+            set_import_status(
+                s,
+                ImportStatus::Error("Target table is not in the catalog".into()),
+            );
+            return;
+        };
+        table
+            .columns
+            .iter()
+            .map(|column| (column.name.clone(), column.data_type.clone()))
+            .collect()
+    };
+    let csv_columns = match preview_columns {
+        Some(columns) if !columns.is_empty() => columns,
+        _ => match import::read_csv(&path, delimiter) {
+            Ok(preview) => preview.columns,
+            Err(message) => {
+                set_import_status(s, ImportStatus::Error(message));
+                return;
+            }
+        },
+    };
+    let table_names: Vec<String> = table_columns
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mapping = import::map_columns(&csv_columns, &table_names);
+    let mut columns = Vec::new();
+    let mut mapped: Vec<(usize, String)> = Vec::new();
+    for (index, entry) in mapping.iter().enumerate() {
+        if let Some(target_column) = &entry.target_column {
+            let data_type = table_columns
+                .iter()
+                .find(|(name, _)| name == target_column)
+                .map(|(_, data_type)| data_type.clone())
+                .unwrap_or_default();
+            columns.push(target_column.clone());
+            mapped.push((index, data_type));
+        }
+    }
+    if columns.is_empty() {
+        set_import_status(
+            s,
+            ImportStatus::Error("No CSV columns match the target table".into()),
+        );
+        return;
+    }
+    let raw_rows = match import::csv_rows(&path, delimiter) {
+        Ok(rows) => rows,
+        Err(message) => {
+            set_import_status(s, ImportStatus::Error(message));
+            return;
+        }
+    };
+    if raw_rows.is_empty() {
+        set_import_status(s, ImportStatus::Error("CSV file has no data rows".into()));
+        return;
+    }
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for raw_row in &raw_rows {
+        let projected: Vec<Option<String>> = mapped
+            .iter()
+            .map(|(index, _)| raw_row.get(*index).cloned().unwrap_or(None))
+            .collect();
+        let values = import::to_sql_values(&projected);
+        let typed = values
+            .into_iter()
+            .zip(mapped.iter())
+            .map(|(value, (_, data_type))| import::coerce_value(value, data_type))
+            .collect();
+        rows.push(typed);
+    }
+    if let Some(dialog) = s.import_dialog.as_mut() {
+        dialog.status = None;
+    }
+    let Some(handle) = s.db.as_ref() else {
+        set_import_status(s, ImportStatus::Error("Not connected".into()));
+        return;
+    };
+    handle.import_csv(target, columns, rows);
+}
+
 fn set_active_editor(s: &mut State, sql: String) {
     if let Some(tab) = s.current_tab_mut() {
         tab.edit = TextEdit::new(sql);
@@ -1994,19 +2324,19 @@ fn scene_history(s: &mut State) {
             sql: "SELECT id, name FROM users ORDER BY id".into(),
             connection: "Local test".into(),
             executed_at: "2026-12-23T09:15:42Z".into(),
-            duration_ms: 2.4,
+            duration_us: 2_400,
         },
         HistoryEntry {
             sql: "SELECT count(*) AS users FROM users".into(),
             connection: "Local test".into(),
             executed_at: "2026-12-23T09:14:08Z".into(),
-            duration_ms: 1.1,
+            duration_us: 1_100,
         },
         HistoryEntry {
             sql: "SELECT * FROM public.us".into(),
             connection: "Local test".into(),
             executed_at: "2026-12-23T09:12:55Z".into(),
-            duration_ms: 0.0,
+            duration_us: 0,
         },
     ];
     crate::open_history_dialog(s);
@@ -2033,6 +2363,34 @@ fn scene_saved(s: &mut State) {
     s.next_saved_id = 3;
 }
 
+fn scene_import(s: &mut State) {
+    scene_connected_catalog(s);
+    let payload: Vec<Vec<Option<String>>> = vec![
+        vec![Some("1".into()), Some("ada".into()), Some("ada@example.com".into())],
+        vec![Some("2".into()), Some("grace".into()), Some("grace@example.com".into())],
+        vec![Some("3".into()), Some("linus".into()), None],
+        vec![Some("4".into()), Some("margaret".into()), Some("margaret@example.com".into())],
+        vec![Some("5".into()), Some("alan".into()), Some("alan@example.com".into())],
+    ];
+    s.import_dialog = Some(ImportDialogState {
+        path: TextEdit::new("/home/ada/users.csv"),
+        delimiter: None,
+        target: Some(BrowseTarget {
+            schema: "public".into(),
+            name: "users".into(),
+        }),
+        preview: Some(import::CsvPreview {
+            columns: vec!["id".into(), "name".into(), "email".into()],
+            rows: payload,
+            total_data_rows: 12,
+        }),
+        status: None,
+        open_menu: None,
+        table: rune_kit::TableState::new().key("import-preview-table"),
+        preview_input: Some(("/home/ada/users.csv".into(), None)),
+    });
+}
+
 fn main() {
     rune::run(AppSpec::<State> {
         scenes: SCENES,
@@ -2050,6 +2408,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const DEFAULT_TEST_DB: &str = "postgresql://grimo:grimo-test@localhost:5433/grimo_test";
+
+    static IMPORT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn test_db_url() -> String {
         std::env::var("GRIMO_TEST_DB").unwrap_or_else(|_| DEFAULT_TEST_DB.to_string())
@@ -2397,6 +2757,27 @@ mod tests {
                 Instant::now() < deadline,
                 "timed out waiting for query, state {:?}",
                 active_query(rt)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+    }
+
+    fn wait_import_status(rt: &mut Runtime<State>) -> ImportStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = rt
+                .state
+                .import_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.status.clone())
+            {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for import status, dialog {:?}",
+                rt.state.import_dialog.as_ref().map(|dialog| &dialog.status)
             );
             std::thread::sleep(Duration::from_millis(10));
             rt.frame(1.0 / 60.0);
@@ -4337,7 +4718,7 @@ mod tests {
             sql: "SELECT 42 AS answer".into(),
             connection: "Local test".into(),
             executed_at: "2026-12-23T09:15:42Z".into(),
-            duration_ms: 1.5,
+            duration_us: 1_500,
         }];
         open_history_dialog(&mut state);
         let mut rt = test_runtime(state);
@@ -4373,7 +4754,7 @@ mod tests {
         assert_eq!(rt.state.history[1].sql, second);
         for entry in &rt.state.history {
             assert_eq!(entry.connection, "Local test");
-            assert!(entry.duration_ms > 0.0, "duration {}", entry.duration_ms);
+            assert!(entry.duration_us > 0, "duration {}", entry.duration_us);
             assert!(entry.executed_at.ends_with('Z'));
             assert!(entry.executed_at.contains('T'));
         }
@@ -4423,7 +4804,168 @@ mod tests {
     }
 
     #[test]
+    fn live_import_csv_inserts_rows_in_one_transaction() {
+        let _guard = IMPORT_TEST_LOCK.lock().expect("import test lock");
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_imp_items;
+                 CREATE TABLE grimo_imp_items (
+                     id BIGINT PRIMARY KEY,
+                     label TEXT NOT NULL,
+                     note TEXT NULL
+                 );
+                 INSERT INTO grimo_imp_items (id, label, note) VALUES (1, 'seed', 'kept');",
+            )
+            .expect("seed import table");
+        let path = std::env::temp_dir().join(format!(
+            "grimo-import-live-{}-ok.csv",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "id,label,extra\n2,\"alpha, beta\",x1\n3,\"say \"\"hi\"\"\",x2\n4,gamma,x3\n",
+        )
+        .expect("write import csv");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_imp_items");
+        click_key(&mut rt, "open-import");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("import-dialog-dialog").is_some());
+        replace_into(&mut rt, "import-path", path.to_str().expect("utf8 path"));
+        rt.update(|s, _| crate::set_import_target(s, "public.grimo_imp_items"));
+        rt.frame(0.0);
+        let dialog = rt.state.import_dialog.as_ref().expect("import dialog open");
+        let preview = dialog.preview.as_ref().expect("preview loaded");
+        assert_eq!(preview.columns, vec!["id", "label", "extra"]);
+        assert_eq!(preview.total_data_rows, 3);
+        assert_eq!(
+            dialog.target.as_ref().map(|target| target.name.as_str()),
+            Some("grimo_imp_items")
+        );
+        assert!(rt.find("import-preview-table").is_some());
+
+        click_key(&mut rt, "import-run");
+        match wait_import_status(&mut rt) {
+            ImportStatus::Success(message) => {
+                assert!(message.contains("3 rows"), "unexpected status: {message}");
+            }
+            other => panic!("expected import success, got {other:?}"),
+        }
+
+        let rows = client
+            .query(
+                "SELECT id, label, note FROM grimo_imp_items ORDER BY id",
+                &[],
+            )
+            .expect("query imported rows");
+        assert_eq!(rows.len(), 4, "seed row plus three imported rows");
+        assert_eq!(rows[0].get::<_, i64>(0), 1);
+        assert_eq!(rows[0].get::<_, String>(1), "seed");
+        assert_eq!(
+            rows[0].get::<_, Option<String>>(2),
+            Some("kept".to_string())
+        );
+        let expected = [(2_i64, "alpha, beta"), (3, "say \"hi\""), (4, "gamma")];
+        for (row, (id, label)) in rows[1..].iter().zip(expected) {
+            assert_eq!(row.get::<_, i64>(0), id);
+            assert_eq!(row.get::<_, String>(1), label);
+            assert_eq!(
+                row.get::<_, Option<String>>(2),
+                None,
+                "note must stay NULL for id {id}"
+            );
+        }
+        let columns: Vec<String> = client
+            .query(
+                "SELECT column_name FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'grimo_imp_items'
+                 ORDER BY ordinal_position",
+                &[],
+            )
+            .expect("query table columns")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["id", "label", "note"]);
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_file(&path);
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_imp_items;")
+            .expect("cleanup import table");
+    }
+
+    #[test]
+    fn live_import_csv_failure_rolls_back_and_names_row() {
+        let _guard = IMPORT_TEST_LOCK.lock().expect("import test lock");
+        let mut client = connect_test_db();
+        client
+            .batch_execute(
+                "DROP TABLE IF EXISTS grimo_imp_items;
+                 CREATE TABLE grimo_imp_items (
+                     id BIGINT PRIMARY KEY,
+                     label TEXT NOT NULL,
+                     note TEXT NULL
+                 );
+                 INSERT INTO grimo_imp_items (id, label, note) VALUES (1, 'seed', NULL);",
+            )
+            .expect("seed import table");
+        let path = std::env::temp_dir().join(format!(
+            "grimo-import-live-{}-fail.csv",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "id,label,extra\n5,first,e1\n1,duplicate,e2\n6,never,e3\n",
+        )
+        .expect("write failing import csv");
+
+        let mut rt = test_runtime(State::default());
+        open_live_browse(&mut rt, "object:public:grimo_imp_items");
+        click_key(&mut rt, "open-import");
+        rt.frame(1.0 / 60.0);
+        replace_into(&mut rt, "import-path", path.to_str().expect("utf8 path"));
+        rt.update(|s, _| crate::set_import_target(s, "public.grimo_imp_items"));
+        rt.frame(0.0);
+
+        click_key(&mut rt, "import-run");
+        match wait_import_status(&mut rt) {
+            ImportStatus::Error(message) => {
+                assert!(
+                    message.contains("row 2"),
+                    "failure must name failing row: {message}"
+                );
+            }
+            other => panic!("expected import failure, got {other:?}"),
+        }
+        assert!(
+            rt.state.import_dialog.is_some(),
+            "failure keeps import dialog open"
+        );
+        let ids: Vec<i64> = client
+            .query("SELECT id FROM grimo_imp_items ORDER BY id", &[])
+            .expect("query rows after failed import")
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(ids, vec![1], "whole import must roll back");
+
+        if let Some(handle) = rt.state.db.take() {
+            handle.shutdown();
+        }
+        let _ = std::fs::remove_file(&path);
+        client
+            .batch_execute("DROP TABLE IF EXISTS grimo_imp_items;")
+            .expect("cleanup import table");
+    }
+
+    #[test]
     fn accessibility_audit_passes_in_every_scene() {
+        assert!(SCENES.iter().any(|(name, _)| *name == "import"));
         assert!(SCENES.iter().any(|(name, _)| *name == "row-actions"));
         assert!(SCENES.iter().any(|(name, _)| *name == "export-dialog"));
         assert!(SCENES.iter().any(|(name, _)| *name == "query-results"));

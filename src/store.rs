@@ -11,7 +11,7 @@ pub struct HistoryEntry {
     pub sql: String,
     pub connection: String,
     pub executed_at: String,
-    pub duration_ms: f64,
+    pub duration_us: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,13 +213,13 @@ mod tests {
                 sql: "SELECT 2".into(),
                 connection: "Local".into(),
                 executed_at: "2026-12-23T10:00:01Z".into(),
-                duration_ms: 4.5,
+                duration_us: 4_500,
             },
             HistoryEntry {
                 sql: "SELECT 1".into(),
                 connection: "Local".into(),
                 executed_at: "2026-12-23T10:00:00Z".into(),
-                duration_ms: 1.25,
+                duration_us: 1_250,
             },
         ]
     }
@@ -245,7 +245,7 @@ mod tests {
                 sql: format!("SELECT {idx}"),
                 connection: "Local".into(),
                 executed_at: format!("2026-12-23T10:00:{:02}Z", idx % 60),
-                duration_ms: idx as f64,
+                duration_us: idx as u64 * 1_000,
             })
             .collect();
         save_history_to(&path, &many).expect("save capped history");

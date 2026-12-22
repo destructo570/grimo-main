@@ -11,11 +11,14 @@ use rune_kit::{
 };
 
 use crate::export::ExportFormat;
+use crate::import;
 use crate::model::{
     BrowsePage, BrowseState, CatalogState, ConnectionState, EditAction, QueryResult, QueryState,
     SqlValue,
 };
-use crate::{CompletionState, ExportSource, ExportStatus, SchemaNode, State};
+use crate::{
+    CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode, State,
+};
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
@@ -515,6 +518,220 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .build(k, &mut layer);
     }
 
+    if let Some(dialog) = s.import_dialog.as_ref() {
+        let path_empty = dialog.path.text.trim().is_empty();
+        let delimiter = match dialog.delimiter {
+            Some(b';') => "semicolon",
+            Some(b'\t') => "tab",
+            _ => "comma",
+        };
+        let target_label = dialog
+            .target
+            .as_ref()
+            .map(|target| format!("{}.{}", target.schema, target.name));
+        let catalog_tables: Vec<String> = match &s.catalog {
+            CatalogState::Loaded(catalog) => catalog
+                .iter()
+                .flat_map(|schema| {
+                    schema
+                        .tables
+                        .iter()
+                        .filter(|table| table.kind == crate::model::TableKind::Table)
+                        .map(move |table| format!("{}.{}", schema.name, table.name))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let table_options: Vec<&str> = catalog_tables.iter().map(String::as_str).collect();
+        let target_columns: Vec<String> = match (&s.catalog, &dialog.target) {
+            (CatalogState::Loaded(catalog), Some(target)) => catalog
+                .iter()
+                .find(|schema| schema.name == target.schema)
+                .and_then(|schema| {
+                    schema
+                        .tables
+                        .iter()
+                        .find(|table| table.name == target.name)
+                })
+                .map(|table| {
+                    table
+                        .columns
+                        .iter()
+                        .map(|column| column.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let mapping = dialog
+            .preview
+            .as_ref()
+            .map(|preview| import::map_columns(&preview.columns, &target_columns));
+        let has_mapping = mapping
+            .as_ref()
+            .is_some_and(|mapping| mapping.iter().any(|entry| entry.target_column.is_some()));
+        let mut form = col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                TextField::new("CSV file", &dialog.path)
+                    .placeholder("/path/to/file.csv")
+                    .on_edit(|s: &mut State| {
+                        &mut s.import_dialog.as_mut().expect("import dialog open").path
+                    })
+                    .build(k)
+                    .key("import-path"),
+            )
+            .child(
+                Select::new("import-delimiter", &["comma", "semicolon", "tab"])
+                    .current(Some(delimiter))
+                    .open(dialog.open_menu == Some(ImportMenu::Delimiter))
+                    .label("Delimiter")
+                    .on_toggle(|s: &mut State| crate::toggle_import_delimiter_menu(s))
+                    .on_close(|s: &mut State| crate::close_import_menus(s))
+                    .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+                        crate::set_import_delimiter(s, value)
+                    })
+                    .build(k, &mut layer),
+            )
+            .child(
+                Select::new("import-target", &table_options)
+                    .current(target_label.as_deref())
+                    .open(dialog.open_menu == Some(ImportMenu::Target))
+                    .label("Target table")
+                    .on_toggle(|s: &mut State| crate::toggle_import_target_menu(s))
+                    .on_close(|s: &mut State| crate::close_import_menus(s))
+                    .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+                        crate::set_import_target(s, value)
+                    })
+                    .build(k, &mut layer),
+            );
+        if let (Some(preview), Some(mapping)) = (dialog.preview.as_ref(), mapping.as_ref()) {
+            let summary = format!(
+                "{} data rows, showing first {}",
+                preview.total_data_rows,
+                preview.rows.len()
+            );
+            let mut table = Table::new(
+                |s: &State| {
+                    &s.import_dialog
+                        .as_ref()
+                        .expect("import dialog open")
+                        .table
+                },
+                |s: &mut State| {
+                    &mut s
+                        .import_dialog
+                        .as_mut()
+                        .expect("import dialog open")
+                        .table
+                },
+                |s: &State| {
+                    s.import_dialog
+                        .as_ref()
+                        .and_then(|dialog| dialog.preview.as_ref())
+                        .map_or(0, |preview| preview.rows.len())
+                },
+                |_s: &State, row_idx| Cow::Owned(format!("import-row-{row_idx}")),
+            )
+            .key("import-preview-table");
+            for (index, entry) in mapping.iter().enumerate() {
+                let title = match &entry.target_column {
+                    Some(target) => format!("{} -> {}", entry.csv_column, target),
+                    None => format!("{} -> (skipped)", entry.csv_column),
+                };
+                table = table.column(
+                    TableColumn::new(format!("import-col-{index}"), title.clone()).label(title),
+                );
+            }
+            let skipped_flags: Vec<bool> = mapping
+                .iter()
+                .map(|entry| entry.target_column.is_none())
+                .collect();
+            let table = table
+                .cell(move |s: &State, row_idx, column_id| {
+                    let Some(dialog) = s.import_dialog.as_ref() else {
+                        return Cell::text("");
+                    };
+                    let Some(preview) = dialog.preview.as_ref() else {
+                        return Cell::text("");
+                    };
+                    let Some(col_idx) = column_id
+                        .strip_prefix("import-col-")
+                        .and_then(|value| value.parse::<usize>().ok())
+                    else {
+                        return Cell::text("");
+                    };
+                    let Some(row) = preview.rows.get(row_idx) else {
+                        return Cell::text("");
+                    };
+                    let value = row.get(col_idx).and_then(|field| field.as_deref()).unwrap_or("");
+                    let skipped = skipped_flags.get(col_idx).copied().unwrap_or(false);
+                    if skipped || value.is_empty() {
+                        Cell::text(value.to_string()).muted()
+                    } else {
+                        Cell::text(value.to_string())
+                    }
+                })
+                .build(s, k)
+                .grow(1.0)
+                .min_h(0.0);
+            form = form.child(
+                col()
+                    .key("import-preview")
+                    .w_full()
+                    .h(220.0)
+                    .gap(6.0)
+                    .child(
+                        text(summary)
+                            .key("import-preview-summary")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    )
+                    .child(table),
+            );
+        }
+        if let Some(status) = dialog.status.as_ref() {
+            let (message, color) = match status {
+                ImportStatus::Success(message) => (message.clone(), k.c.text_muted),
+                ImportStatus::Error(message) => (message.clone(), k.c.danger.fg),
+            };
+            form = form.child(
+                text(message)
+                    .key("import-status")
+                    .font(k.ty.small)
+                    .color(color)
+                    .wrap(),
+            );
+        }
+        let can_run = !path_empty && dialog.target.is_some() && has_mapping;
+        let buttons = row()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new("Close")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::close_import_dialog(s))
+                    .build(k)
+                    .key("import-close"),
+            )
+            .child(
+                Button::new("Import")
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!can_run)
+                    .on_press(|s: &mut State| crate::run_import(s))
+                    .build(k)
+                    .key("import-run"),
+            );
+        Dialog::new("import-dialog", "Import CSV")
+            .open(true)
+            .close_button(false)
+            .child(form)
+            .footer(buttons)
+            .on_close(|s: &mut State| crate::close_import_dialog(s))
+            .build(k, &mut layer);
+    }
+
     if s.history_open {
         let content = if s.history.is_empty() {
             text("No queries yet")
@@ -549,7 +766,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 match column_id {
                     "when" => Cell::text(entry.executed_at.clone()).mono().muted(),
                     "connection" => Cell::text(entry.connection.clone()),
-                    "duration" => Cell::text(format!("{:.1} ms", entry.duration_ms)).mono(),
+                    "duration" => {
+                        Cell::text(format!("{:.3} ms", entry.duration_us as f64 / 1000.0)).mono()
+                    }
                     "sql" => {
                         let sql = entry.sql.clone();
                         let label = format!("Load query {}", entry.sql);
@@ -1205,6 +1424,14 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                         .on_press(|s: &mut State| crate::browse_next(s))
                         .build(k)
                         .key("browse-next"),
+                )
+                .child(
+                    Button::new("Import")
+                        .variant(ButtonVariant::Neutral)
+                        .disabled(s.pk_column.is_empty())
+                        .on_press(|s: &mut State| crate::open_import_dialog(s))
+                        .build(k)
+                        .key("open-import"),
                 )
                 .child(
                     Button::new("Export")
