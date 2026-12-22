@@ -3,7 +3,8 @@
 
 use rune::{Cx, El, Tx, col, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Sidebar, SidebarHeader, SidebarRow, SidebarSection, Spinner,
+    Button, ButtonVariant, Dialog, Field, Select, Sidebar, SidebarHeader, SidebarRow,
+    SidebarSection, Spinner, TextField, TextInput,
 };
 
 use crate::model::ConnectionState;
@@ -11,7 +12,7 @@ use crate::State;
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
-    let layer: Vec<El> = Vec::new();
+    let mut layer: Vec<El> = Vec::new();
 
     let rows = s.conns.iter().map(|config| {
         let id = config.id;
@@ -42,6 +43,37 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full(),
         );
     }
+    if crate::can_connect(s) {
+        footer = footer.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    Button::new("Edit")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut State| crate::open_edit_dialog(s))
+                        .build(k)
+                        .key("edit-connection")
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(|s: &mut State| crate::delete_selected(s))
+                        .build(k)
+                        .key("delete-connection")
+                        .grow(1.0),
+                ),
+        );
+    }
+    footer = footer.child(
+        Button::new("New")
+            .variant(ButtonVariant::Neutral)
+            .on_press(|s: &mut State| crate::open_new_dialog(s))
+            .build(k)
+            .key("new-connection")
+            .w_full(),
+    );
 
     let section = SidebarSection::new("Saved connections")
         .key("saved-connections")
@@ -135,6 +167,130 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(sidebar),
         )
         .child(status_pane);
+
+    if let Some(draft) = s.dialog.as_ref() {
+        let title = if draft.editing.is_some() {
+            "Edit connection"
+        } else {
+            "New connection"
+        };
+        let valid = draft.is_valid();
+        let port_invalid = draft.port_value().is_none();
+
+        let mut port = TextInput::new(&draft.port)
+            .label("Port")
+            .placeholder("5432")
+            .width(None)
+            .invalid(port_invalid)
+            .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").port);
+        if port_invalid {
+            port = port.description("Port must be a number");
+        }
+
+        let form = col()
+            .w_full()
+            .gap(12.0)
+            .child(
+                TextField::new("Name", &draft.name)
+                    .placeholder("Local dev")
+                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").name)
+                    .build(k)
+                    .key("draft-name"),
+            )
+            .child(
+                TextField::new("Host", &draft.host)
+                    .placeholder("localhost")
+                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").host)
+                    .build(k)
+                    .key("draft-host"),
+            )
+            .child(
+                Field::new()
+                    .label("Port")
+                    .control(port.build(k).key("draft-port"))
+                    .build(k),
+            )
+            .child(
+                TextField::new("User", &draft.user)
+                    .placeholder("postgres")
+                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").user)
+                    .build(k)
+                    .key("draft-user"),
+            )
+            .child(
+                Field::new()
+                    .label("Password")
+                    .control(
+                        TextInput::new(&draft.password)
+                            .label("Password")
+                            .placeholder("Password")
+                            .width(None)
+                            .secure()
+                            .on_edit(|s: &mut State| {
+                                &mut s.dialog.as_mut().expect("dialog open").password
+                            })
+                            .build(k)
+                            .key("draft-password"),
+                    )
+                    .build(k),
+            )
+            .child(
+                TextField::new("Database", &draft.database)
+                    .placeholder("postgres")
+                    .on_edit(|s: &mut State| {
+                        &mut s.dialog.as_mut().expect("dialog open").database
+                    })
+                    .build(k)
+                    .key("draft-database"),
+            )
+            .child(
+                Select::new("draft-ssl", &["disable", "prefer", "require", "verify-full"])
+                    .current(Some(draft.ssl.as_str()))
+                    .open(draft.ssl_open)
+                    .label("SSL mode")
+                    .on_toggle(|s: &mut State| crate::toggle_dialog_ssl(s))
+                    .on_close(|s: &mut State| crate::close_ssl_menu(s))
+                    .on_choose(|s: &mut State, value: &str, _: &mut Tx| {
+                        crate::choose_dialog_ssl(s, value)
+                    })
+                    .build(k, &mut layer),
+            );
+
+        let buttons = row()
+            .gap(8.0)
+            .justify_end()
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| crate::close_dialog(s))
+                    .build(k)
+                    .key("dialog-cancel"),
+            )
+            .child(
+                Button::new("Save")
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!valid)
+                    .on_press(|s: &mut State| crate::save_dialog(s))
+                    .build(k)
+                    .key("dialog-save"),
+            )
+            .child(
+                Button::new("Connect")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!valid)
+                    .on_press(|s: &mut State| crate::connect_from_dialog(s))
+                    .build(k)
+                    .key("dialog-connect"),
+            );
+
+        Dialog::new("conn-dialog", title)
+            .open(true)
+            .close_button(false)
+            .child(form)
+            .footer(buttons)
+            .on_close(|s: &mut State| crate::close_dialog(s))
+            .build(k, &mut layer);
+    }
 
     rune_kit::root(body, layer)
 }

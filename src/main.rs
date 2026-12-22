@@ -7,7 +7,7 @@ mod view;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-use rune::{AppSpec, Tx};
+use rune::{AppSpec, TextEdit, Tx};
 
 use model::{
     Action, Auth, ConnEvent, ConnId, ConnectionConfig, ConnectionInfo, ConnectionState, Effects,
@@ -21,12 +21,83 @@ pub const SCENES: &[(&str, fn(&mut State))] = &[
     ("failed", scene_failed),
     // Keeps the documented `--scene on` verification snapshot on the connected shell.
     ("on", scene_connected),
+    ("dialog-new", scene_dialog_new),
 ];
+
+pub struct ConnectionDraft {
+    pub editing: Option<ConnId>,
+    pub name: TextEdit,
+    pub host: TextEdit,
+    pub port: TextEdit,
+    pub user: TextEdit,
+    pub password: TextEdit,
+    pub database: TextEdit,
+    pub ssl: SslMode,
+    pub ssl_open: bool,
+}
+
+impl ConnectionDraft {
+    pub fn new() -> Self {
+        Self {
+            editing: None,
+            name: TextEdit::default(),
+            host: TextEdit::default(),
+            port: TextEdit::default(),
+            user: TextEdit::default(),
+            password: TextEdit::default(),
+            database: TextEdit::default(),
+            ssl: SslMode::Prefer,
+            ssl_open: false,
+        }
+    }
+
+    pub fn from_config(config: &ConnectionConfig) -> Self {
+        let Auth::Password(password) = &config.auth;
+        Self {
+            editing: Some(config.id),
+            name: TextEdit::new(config.name.clone()),
+            host: TextEdit::new(config.host.clone()),
+            port: TextEdit::new(config.port.to_string()),
+            user: TextEdit::new(config.user.clone()),
+            password: TextEdit::new(password.clone()),
+            database: TextEdit::new(config.database.clone()),
+            ssl: config.ssl,
+            ssl_open: false,
+        }
+    }
+
+    pub fn port_value(&self) -> Option<u16> {
+        self.port.text.trim().parse().ok()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.name.text.trim().is_empty()
+            && !self.host.text.trim().is_empty()
+            && !self.database.text.trim().is_empty()
+            && self.port_value().is_some()
+    }
+
+    fn to_config(&self, id: ConnId, port: u16) -> ConnectionConfig {
+        ConnectionConfig {
+            id,
+            name: self.name.text.clone(),
+            host: self.host.text.clone(),
+            port,
+            user: self.user.text.clone(),
+            auth: Auth::Password(self.password.text.clone()),
+            database: self.database.text.clone(),
+            ssl: self.ssl,
+            tunnel: None,
+        }
+    }
+}
 
 pub struct State {
     pub conns: Vec<ConnectionConfig>,
     pub selected: Option<ConnId>,
     pub conn: ConnectionState,
+    pub dialog: Option<ConnectionDraft>,
+    pub next_conn_id: u64,
     pub events_rx: Receiver<ConnEvent>,
     pub events_tx: Sender<ConnEvent>,
     pub waker: Option<rune::Waker>,
@@ -41,6 +112,8 @@ impl Default for State {
             conns,
             selected,
             conn: ConnectionState::Disconnected,
+            dialog: None,
+            next_conn_id: 2,
             events_rx,
             events_tx,
             waker: None,
@@ -119,6 +192,98 @@ fn request_disconnect(s: &mut State) {
     step_conn(s, ConnEvent::RequestDisconnect);
 }
 
+pub fn open_new_dialog(s: &mut State) {
+    s.dialog = Some(ConnectionDraft::new());
+}
+
+pub fn open_edit_dialog(s: &mut State) {
+    let Some(id) = s.selected else { return };
+    let Some(config) = s.conns.iter().find(|config| config.id == id) else {
+        return;
+    };
+    s.dialog = Some(ConnectionDraft::from_config(config));
+}
+
+pub fn close_dialog(s: &mut State) {
+    s.dialog = None;
+}
+
+pub fn delete_selected(s: &mut State) {
+    let Some(id) = s.selected else { return };
+    s.conns.retain(|config| config.id != id);
+    if s.selected == Some(id) {
+        s.selected = None;
+    }
+    if s.dialog
+        .as_ref()
+        .is_some_and(|draft| draft.editing == Some(id))
+    {
+        s.dialog = None;
+    }
+}
+
+pub fn toggle_dialog_ssl(s: &mut State) {
+    if let Some(draft) = s.dialog.as_mut() {
+        draft.ssl_open = !draft.ssl_open;
+    }
+}
+
+pub fn close_ssl_menu(s: &mut State) {
+    if let Some(draft) = s.dialog.as_mut() {
+        draft.ssl_open = false;
+    }
+}
+
+pub fn choose_dialog_ssl(s: &mut State, value: &str) {
+    if let Some(draft) = s.dialog.as_mut() {
+        draft.ssl = match value {
+            "disable" => SslMode::Disable,
+            "prefer" => SslMode::Prefer,
+            "require" => SslMode::Require,
+            "verify-full" => SslMode::VerifyFull,
+            _ => SslMode::Prefer,
+        };
+        draft.ssl_open = false;
+    }
+}
+
+fn persist_draft(s: &mut State, draft: &ConnectionDraft) -> Option<ConnId> {
+    if !draft.is_valid() {
+        return None;
+    }
+    let port = draft.port_value()?;
+    let editing = draft.editing;
+    let id = editing.unwrap_or_else(|| {
+        let id = ConnId(s.next_conn_id);
+        s.next_conn_id += 1;
+        id
+    });
+    let config = draft.to_config(id, port);
+    match editing.and_then(|id| s.conns.iter().position(|config| config.id == id)) {
+        Some(index) => s.conns[index] = config,
+        None => s.conns.push(config),
+    }
+    Some(id)
+}
+
+pub fn save_dialog(s: &mut State) {
+    let Some(draft) = s.dialog.take() else { return };
+    if persist_draft(s, &draft).is_none() {
+        s.dialog = Some(draft);
+    }
+}
+
+pub fn connect_from_dialog(s: &mut State) {
+    let Some(draft) = s.dialog.take() else { return };
+    match persist_draft(s, &draft) {
+        Some(id) => {
+            s.selected = Some(id);
+            request_connect_selected(s);
+        }
+        None => s.dialog = Some(draft),
+    }
+}
+
 fn scene_disconnected(s: &mut State) {
     s.selected = Some(ConnId(1));
     s.conn = ConnectionState::Disconnected;
@@ -144,6 +309,12 @@ fn scene_failed(s: &mut State) {
     s.conn = ConnectionState::Failed("connection refused: localhost:5434".into());
 }
 
+fn scene_dialog_new(s: &mut State) {
+    s.selected = Some(ConnId(1));
+    s.conn = ConnectionState::Disconnected;
+    s.dialog = Some(ConnectionDraft::new());
+}
+
 fn main() {
     rune::run(AppSpec::<State> {
         scenes: SCENES,
@@ -157,7 +328,7 @@ fn main() {
 mod tests {
     use super::*;
     use postgres::{Client, NoTls};
-    use rune::{Env, Runtime};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
     use std::time::{Duration, Instant};
 
     const DEFAULT_TEST_DB: &str = "postgresql://grimo:grimo-test@localhost:5433/grimo_test";
@@ -338,6 +509,43 @@ mod tests {
         }
     }
 
+    fn test_runtime(state: State) -> Runtime<State> {
+        let env = Env { system_dark: true, scale: 2.0 };
+        let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
+        rt.poll = Some(poll);
+        rt.frame(0.0);
+        rt
+    }
+
+    fn type_into(rt: &mut Runtime<State>, key: &str, text: &str) {
+        rt.update(|_, tx| tx.focus(key, false));
+        rt.frame(0.0);
+        for ch in text.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+    }
+
+    fn replace_into(rt: &mut Runtime<State>, key: &str, text: &str) {
+        rt.update(|_, tx| tx.focus(key, false));
+        rt.frame(0.0);
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods::CMD,
+        });
+        rt.frame(0.0);
+        for ch in text.chars() {
+            rt.key(KeyEvent {
+                key: Key::Text(ch.to_string()),
+                mods: Mods::default(),
+            });
+            rt.frame(0.0);
+        }
+    }
+
     #[test]
     fn connect_reaches_real_postgres() {
         let env = Env { system_dark: true, scale: 2.0 };
@@ -402,6 +610,136 @@ mod tests {
         };
         assert!(!message.is_empty(), "failure should carry a message");
         assert!(!message.contains("grimo-test"), "credentials leaked: {message}");
+    }
+
+    fn fill_new_connection(
+        rt: &mut Runtime<State>,
+        name: &str,
+        host: &str,
+        port: &str,
+        user: &str,
+        password: &str,
+        database: &str,
+    ) {
+        type_into(rt, "draft-name", name);
+        type_into(rt, "draft-host", host);
+        type_into(rt, "draft-port", port);
+        type_into(rt, "draft-user", user);
+        type_into(rt, "draft-password", password);
+        type_into(rt, "draft-database", database);
+    }
+
+    #[test]
+    fn new_connection_via_dialog() {
+        let mut rt = test_runtime(State::default());
+        let before = rt.state.conns.len();
+        click_key(&mut rt, "new-connection");
+        assert!(rt.state.dialog.is_some());
+
+        fill_new_connection(
+            &mut rt,
+            "Staging",
+            "db.staging",
+            "5432",
+            "staging",
+            "s3cret",
+            "staging_db",
+        );
+        click_key(&mut rt, "dialog-save");
+
+        assert!(rt.state.dialog.is_none(), "save should close the dialog");
+        assert_eq!(rt.state.conns.len(), before + 1);
+        let saved = rt.state.conns.last().expect("saved connection");
+        assert_eq!(saved.id, ConnId(2));
+        assert_eq!(saved.name, "Staging");
+        assert_eq!(saved.host, "db.staging");
+        assert_eq!(saved.port, 5432);
+        assert_eq!(saved.user, "staging");
+        assert_eq!(saved.auth, Auth::Password("s3cret".into()));
+        assert_eq!(saved.database, "staging_db");
+        assert_eq!(saved.ssl, SslMode::Prefer);
+        assert!(rt.find("conn-2").is_some(), "sidebar should gain row conn-2");
+    }
+
+    #[test]
+    fn edit_connection_updates_in_place() {
+        let mut rt = test_runtime(State::default());
+        click_key(&mut rt, "edit-connection");
+        assert_eq!(
+            rt.state.dialog.as_ref().and_then(|draft| draft.editing),
+            Some(ConnId(1))
+        );
+
+        replace_into(&mut rt, "draft-name", "Renamed");
+        click_key(&mut rt, "dialog-save");
+
+        assert!(rt.state.dialog.is_none());
+        assert_eq!(rt.state.conns.len(), 1);
+        assert_eq!(rt.state.conns[0].id, ConnId(1));
+        assert_eq!(rt.state.conns[0].name, "Renamed");
+    }
+
+    #[test]
+    fn delete_connection_removes_row() {
+        let mut rt = test_runtime(State::default());
+        assert_eq!(rt.state.selected, Some(ConnId(1)));
+        click_key(&mut rt, "delete-connection");
+        assert!(rt.state.conns.is_empty());
+        assert_eq!(rt.state.selected, None);
+        assert!(rt.find("conn-1").is_none());
+    }
+
+    #[test]
+    fn validation_blocks_empty_save() {
+        let mut rt = test_runtime(State::default());
+        let before = rt.state.conns.len();
+        click_key(&mut rt, "new-connection");
+        click_key(&mut rt, "dialog-save");
+        assert!(rt.state.dialog.is_some(), "invalid save must keep dialog open");
+        assert_eq!(rt.state.conns.len(), before);
+    }
+
+    #[test]
+    fn connect_from_dialog_saves_and_connects() {
+        let mut rt = test_runtime(State::default());
+        let before = rt.state.conns.len();
+        click_key(&mut rt, "new-connection");
+        fill_new_connection(
+            &mut rt,
+            "Dialog live",
+            "localhost",
+            "5433",
+            "grimo",
+            "grimo-test",
+            "grimo_test",
+        );
+        click_key(&mut rt, "dialog-connect");
+        assert_eq!(rt.state.conns.len(), before + 1);
+        assert!(rt.state.dialog.is_none());
+        let added = rt.state.conns.last().expect("added connection");
+        assert_eq!(added.name, "Dialog live");
+        assert_eq!(added.id, ConnId(2));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !matches!(rt.state.conn, ConnectionState::Connected(_)) {
+            if let ConnectionState::Failed(message) = &rt.state.conn {
+                panic!("live dialog connection failed: {message}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Connected, still {:?}",
+                rt.state.conn
+            );
+            std::thread::sleep(Duration::from_millis(10));
+            rt.frame(1.0 / 60.0);
+        }
+        match &rt.state.conn {
+            ConnectionState::Connected(info) => {
+                assert_eq!(info.config.id, ConnId(2));
+                assert_eq!(info.config.name, "Dialog live");
+            }
+            _ => unreachable!(),
+        }
     }
 
     #[test]
