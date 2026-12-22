@@ -4,13 +4,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use rune::{Align, Cx, El, KeyEvent, Side, Tx, col, el, row, text};
+use rune::{Align, Cx, El, Icon, KeyEvent, Side, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
-    Button, ButtonVariant, Cell, CodeEditor, Dialog, Field, GraphNode, NodeGraph, NodeRenderCtx,
-    Select, Sidebar, SidebarHeader, SidebarRow, SidebarSection, Spinner, Switch, Table, TabStrip,
-    TableColumn, TextField, TextInput, Tree,
+    Button, ButtonVariant, Cell, CodeEditor, ControlSize, Dialog, Field, GraphNode, IconButton,
+    IconButtonVariant, NodeGraph, NodeRenderCtx, Select, Sidebar, SidebarRow, SidebarSection,
+    Spinner, Switch, Table, TableColumn, TableStyle, TabStrip, TextField, TextInput, Tree,
 };
+use rune_theme_opencode::icons;
 
 use crate::export::ExportFormat;
 use crate::import;
@@ -26,72 +27,124 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let k = rune_theme_opencode::kit(cx.system_dark());
     let mut layer: Vec<El> = Vec::new();
 
+    let connection_state_dot = |conn: &ConnectionState| -> El {
+        match conn {
+            ConnectionState::Connecting => el()
+                .size(14.0, 14.0)
+                .center()
+                .a11y_hidden()
+                .child(Spinner::new().essential(true).build(k)),
+            _ => {
+                let color = match conn {
+                    ConnectionState::Connected(_) => k.c.success.fg,
+                    ConnectionState::Failed(_) => k.c.danger.fg,
+                    ConnectionState::Connecting => k.c.text_muted,
+                    ConnectionState::Disconnected => k.c.text_muted,
+                };
+                el()
+                    .size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(color)
+                    .a11y_hidden()
+            }
+        }
+    };
+
+    let active_config = || -> Option<&ConnectionConfig> {
+        match &s.conn {
+            ConnectionState::Connected(info) => Some(&info.config),
+            _ => s
+                .selected
+                .and_then(|id| s.conns.iter().find(|config| config.id == id)),
+        }
+    };
+
     let conn_row = |config: &ConnectionConfig| {
         let id = config.id;
+        let selected = s.selected == Some(id);
         let subtitle = match &config.tunnel {
             Some(Tunnel::Ssh { host, .. }) => {
                 format!("{}:{} via {}", config.host, config.port, host)
             }
             None => format!("{}:{}", config.host, config.port),
         };
-        SidebarRow::new(config.name.clone())
+        let mut row = SidebarRow::new(config.name.clone())
             .subtitle(subtitle)
-            .selected(s.selected == Some(id))
+            .selected(selected)
+            .height(34.0)
+            .title_style(k.ty.ui_compact)
+            .subtitle_style(k.ty.small)
+            .subtitle_color(if selected {
+                k.c.text_muted
+            } else {
+                k.c.text_faint
+            })
             .on_select(move |s: &mut State, _: &mut Tx| s.selected = Some(id))
             .build(k)
-            .key(format!("conn-{}", id.0))
+            .key(format!("conn-{}", id.0));
+        if selected {
+            row = row.fill(k.alpha(k.c.bg_accent, if k.dark { 0.3 } else { 0.16 }));
+        }
+        row
     };
 
-    let mut footer = col().w_full().gap(6.0).child(
-        Button::new("Connect")
-            .variant(ButtonVariant::Submit)
-            .disabled(!crate::can_connect(s))
-            .on_press(|s: &mut State| crate::request_connect_selected(s))
-            .build(k)
-            .key("connect")
-            .w_full(),
-    );
+    let mut connection_actions = row()
+        .key("connections-toolbar")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(
+            Button::new("Connect")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .disabled(!crate::can_connect(s))
+                .on_press(|s: &mut State| crate::request_connect_selected(s))
+                .build(k)
+                .key("connect"),
+        );
     if matches!(s.conn, ConnectionState::Connected(_)) {
-        footer = footer.child(
-            Button::new("Disconnect")
-                .variant(ButtonVariant::Neutral)
+        connection_actions = connection_actions.child(
+            IconButton::new(&icons::CIRCLE_BAN_SIGN)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("Disconnect")
                 .on_press(|s: &mut State| crate::request_disconnect(s))
                 .build(k)
-                .key("disconnect")
-                .w_full(),
+                .key("disconnect"),
         );
     }
     if crate::can_connect(s) {
-        footer = footer.child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .child(
-                    Button::new("Edit")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut State| crate::open_edit_dialog(s))
-                        .build(k)
-                        .key("edit-connection")
-                        .grow(1.0),
-                )
-                .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Danger)
-                        .on_press(|s: &mut State| crate::delete_selected(s))
-                        .build(k)
-                        .key("delete-connection")
-                        .grow(1.0),
-                ),
-        );
+        connection_actions = connection_actions
+            .child(
+                IconButton::new(&icons::PENCIL_LINE)
+                    .variant(IconButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .label("Edit")
+                    .on_press(|s: &mut State| crate::open_edit_dialog(s))
+                    .build(k)
+                    .key("edit-connection"),
+            )
+            .child(
+                IconButton::new(&icons::TRASH)
+                    .variant(IconButtonVariant::GhostDanger)
+                    .control_size(ControlSize::Regular)
+                    .label("Delete")
+                    .on_press(|s: &mut State| crate::delete_selected(s))
+                    .build(k)
+                    .key("delete-connection"),
+            );
     }
-    footer = footer.child(
-        Button::new("New")
-            .variant(ButtonVariant::Neutral)
-            .on_press(|s: &mut State| crate::open_new_dialog(s))
-            .build(k)
-            .key("new-connection")
-            .w_full(),
-    );
+    connection_actions = connection_actions
+        .child(el().grow(1.0))
+        .child(
+            IconButton::new(&icons::PLUS)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .label("New")
+                .on_press(|s: &mut State| crate::open_new_dialog(s))
+                .build(k)
+                .key("new-connection"),
+        );
 
     let ungrouped: Vec<&ConnectionConfig> = s
         .conns
@@ -121,8 +174,67 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
 
+    let catalog_ready = matches!(s.conn, ConnectionState::Connected(_))
+        && matches!(s.catalog, CatalogState::Loaded(_));
+
+    let app_bar = col()
+        .key("app-bar")
+        .w_full()
+        .h(44.0)
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("appbar-connection")
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .fill(k.c.layer_02)
+                        .border(1.0, k.c.border_muted)
+                        .child(connection_state_dot(&s.conn))
+                        .child(
+                            text(
+                                active_config()
+                                    .map(|config| config.name.clone())
+                                    .unwrap_or_else(|| "No connection".into()),
+                            )
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base)
+                            .nowrap(),
+                        )
+                        .children(active_config().map(|config| {
+                            text(format!("{}:{}", config.host, config.port))
+                                .font(k.ty.mono)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0)
+                        })),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("ERD")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .icon(&icons::OUTLINE_WORKTREE)
+                        .disabled(!catalog_ready)
+                        .pressed(s.erd_open)
+                        .on_press(|s: &mut State| crate::open_erd(s))
+                        .build(k)
+                        .key("open-erd"),
+                ),
+        );
+
     let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
-        let catalog_ready = matches!(s.catalog, CatalogState::Loaded(_));
         let mut schema = col()
             .key("schema-section")
             .w_full()
@@ -137,17 +249,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .center_y()
                     .child(
                         text("Schema")
-                            .font(k.ty.ui)
+                            .font(k.ty.ui_compact)
                             .color(k.c.text_muted)
                             .grow(1.0),
-                    )
-                    .child(
-                        Button::new("ERD")
-                            .variant(ButtonVariant::Neutral)
-                            .disabled(!catalog_ready)
-                            .on_press(|s: &mut State| crate::open_erd(s))
-                            .build(k)
-                            .key("open-erd"),
                     ),
             );
         match &s.catalog {
@@ -220,7 +324,11 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .key("saved-queries")
         .w_full()
         .gap(4.0)
-        .child(text("Saved queries").font(k.ty.ui).color(k.c.text_muted));
+        .child(
+            text("Saved queries")
+                .font(k.ty.ui_compact)
+                .color(k.c.text_muted),
+        );
     if s.saved.is_empty() {
         saved_col = saved_col.child(
             text("No saved queries")
@@ -235,11 +343,14 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             row()
                 .key(format!("saved-query-row-{id}"))
                 .w_full()
-                .gap(4.0)
+                .gap(2.0)
                 .center_y()
                 .child(
                     SidebarRow::new(query.name.clone())
                         .subtitle(query.sql.clone())
+                        .height(34.0)
+                        .title_style(k.ty.ui_compact)
+                        .subtitle_style(k.ty.small)
                         .on_select(move |s: &mut State, _: &mut Tx| {
                             crate::load_saved_query(s, id)
                         })
@@ -248,8 +359,10 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .grow(1.0),
                 )
                 .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Danger)
+                    IconButton::new(&icons::TRASH)
+                        .variant(IconButtonVariant::GhostDanger)
+                        .control_size(ControlSize::Regular)
+                        .label("Delete")
                         .on_press(move |s: &mut State| crate::delete_saved_query(s, id))
                         .build(k)
                         .key(format!("saved-delete-{id}")),
@@ -261,7 +374,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(12.0);
+        .px(10.0)
+        .py(10.0)
+        .gap(10.0)
+        .child(
+            text("Connections")
+                .key("sidebar-title")
+                .font(k.ty.ui_compact)
+                .color(k.c.text_muted),
+        )
+        .child(connection_actions);
     for section in conn_sections {
         sidebar_body = sidebar_body.child(section);
     }
@@ -272,16 +394,17 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let sidebar = Sidebar::new()
         .label("Saved connections")
-        .header(SidebarHeader::new("Grimo").build(k))
+        .inset(10.0)
+        .row_height(34.0)
         .body(sidebar_body)
-        .footer(footer)
         .build(k);
 
     let status = match &s.conn {
         ConnectionState::Disconnected => text("Not connected")
             .font(k.ty.body)
             .color(k.c.text_muted)
-            .key("conn-status"),
+            .key("conn-status")
+            .wrap(),
         ConnectionState::Connecting => {
             let name = s
                 .selected
@@ -334,11 +457,48 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_w(0.0)
         .fill(k.c.bg_base)
-        .px(32.0)
-        .py(24.0)
-        .gap(12.0)
-        .child(text("Connection").font(k.ty.ui).color(k.c.text_muted))
-        .child(status);
+        .center()
+        .child(
+            col()
+                .w_full()
+                .max_w(420.0)
+                .px(24.0)
+                .py(24.0)
+                .gap(10.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_muted)
+                .radius(k.radius.lg)
+                .child(
+                    text("Grimo")
+                        .font(TextStyle {
+                            size: 20.0,
+                            weight: 600.0,
+                            line_height: 28.0,
+                            ..k.ty.ui_medium
+                        })
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text("Connect to a PostgreSQL database to browse tables and run queries.")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .wrap(),
+                )
+                .child(status)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_start()
+                        .child(
+                            Button::new("Connect")
+                                .variant(ButtonVariant::Submit)
+                                .disabled(!crate::can_connect(s))
+                                .on_press(|s: &mut State| crate::request_connect_selected(s))
+                                .build(k)
+                                .key("hero-connect"),
+                        ),
+                ),
+        );
 
     let main_pane = if matches!(s.conn, ConnectionState::Connected(_)) {
         if s.erd_open {
@@ -350,20 +510,57 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         status_pane
     };
 
-    let body = row()
+    let status_bar_text = match &s.conn {
+        ConnectionState::Connected(info) => {
+            format!("Connected to {} · {}", info.config.name, info.server_version)
+        }
+        ConnectionState::Connecting => "Connecting…".into(),
+        ConnectionState::Failed(_) => "Connection failed".into(),
+        ConnectionState::Disconnected => "Not connected".into(),
+    };
+    let status_bar = col()
+        .key("status-bar")
+        .w_full()
+        .h(24.0)
+        .fill(k.c.layer_01)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .h_full()
+                .px(12.0)
+                .center_y()
+                .child(
+                    text(status_bar_text)
+                        .key("status-bar-text")
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .truncate(),
+                ),
+        );
+
+    let body = col()
         .w_full()
         .h_full()
-        .fill(k.c.page)
+        .fill(k.c.layer_01)
+        .child(app_bar)
         .child(
-            col()
-                .key("connections-pane")
-                .w(300.0)
-                .h_full()
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_muted)
-                .child(sidebar),
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(
+                    col()
+                        .key("connections-pane")
+                        .w(240.0)
+                        .h_full()
+                        .fill(k.c.layer_01)
+                        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
+                        .child(sidebar),
+                )
+                .child(main_pane),
         )
-        .child(main_pane);
+        .child(status_bar);
 
     if let Some(draft) = s.dialog.as_ref() {
         let title = if draft.editing.is_some() {
@@ -384,9 +581,39 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             port = port.description("Port must be a number");
         }
 
+        let host_field = TextField::new("Host", &draft.host)
+            .placeholder("localhost")
+            .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").host)
+            .build(k)
+            .key("draft-host");
+        let port_field = Field::new()
+            .label("Port")
+            .control(port.build(k).key("draft-port"))
+            .build(k);
+        let user_field = TextField::new("User", &draft.user)
+            .placeholder("postgres")
+            .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").user)
+            .build(k)
+            .key("draft-user");
+        let password_field = Field::new()
+            .label("Password")
+            .control(
+                TextInput::new(&draft.password)
+                    .label("Password")
+                    .placeholder("Password")
+                    .width(None)
+                    .secure()
+                    .on_edit(|s: &mut State| {
+                        &mut s.dialog.as_mut().expect("dialog open").password
+                    })
+                    .build(k)
+                    .key("draft-password"),
+            )
+            .build(k);
+
         let mut form = col()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(
                 TextField::new("Name", &draft.name)
                     .placeholder("Local dev")
@@ -399,10 +626,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .w_full()
                     .gap(8.0)
                     .center_y()
-                    .child(text("Connect via SSH").font(k.ty.ui))
+                    .child(
+                        text("Connect via SSH")
+                            .font(k.ty.text_xsmall_medium)
+                            .color(k.c.text_muted)
+                            .grow(1.0),
+                    )
                     .child(
                         Switch::new(draft.tunnel.is_some())
                             .label("Connect via SSH")
+                            .hide_label()
                             .on_toggle(|s: &mut State| crate::toggle_dialog_tunnel(s))
                             .build(k)
                             .h(24.0)
@@ -429,63 +662,74 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             if tunnel_port_invalid {
                 tunnel_port = tunnel_port.description("SSH port must be a number");
             }
+            let tunnel_host = TextField::new("SSH host", &tunnel.host)
+                .placeholder("bastion.example.com")
+                .on_edit(|s: &mut State| {
+                    &mut s.dialog
+                        .as_mut()
+                        .expect("dialog open")
+                        .tunnel
+                        .as_mut()
+                        .expect("tunnel enabled")
+                        .host
+                })
+                .build(k)
+                .key("draft-tunnel-host");
+            let tunnel_port_field = Field::new()
+                .label("SSH port")
+                .control(tunnel_port.build(k).key("draft-tunnel-port"))
+                .build(k);
+            let tunnel_user = TextField::new("SSH user", &tunnel.user)
+                .placeholder("ssh user")
+                .on_edit(|s: &mut State| {
+                    &mut s.dialog
+                        .as_mut()
+                        .expect("dialog open")
+                        .tunnel
+                        .as_mut()
+                        .expect("tunnel enabled")
+                        .user
+                })
+                .build(k)
+                .key("draft-tunnel-user");
+            let tunnel_key = TextField::new("Key path", &tunnel.key_path)
+                .placeholder("~/.ssh/id_ed25519")
+                .on_edit(|s: &mut State| {
+                    &mut s.dialog
+                        .as_mut()
+                        .expect("dialog open")
+                        .tunnel
+                        .as_mut()
+                        .expect("tunnel enabled")
+                        .key_path
+                })
+                .build(k)
+                .key("draft-tunnel-key");
             form = form.child(
                 col()
                     .key("ssh-tunnel-fields")
                     .w_full()
-                    .gap(8.0)
-                    .child(text("SSH tunnel").font(k.ty.ui).color(k.c.text_muted))
+                    .gap(10.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_muted)
+                    .radius(k.radius.md)
                     .child(
-                        TextField::new("SSH host", &tunnel.host)
-                            .placeholder("bastion.example.com")
-                            .on_edit(|s: &mut State| {
-                                &mut s.dialog
-                                    .as_mut()
-                                    .expect("dialog open")
-                                    .tunnel
-                                    .as_mut()
-                                    .expect("tunnel enabled")
-                                    .host
-                            })
-                            .build(k)
-                            .key("draft-tunnel-host"),
+                        text("SSH tunnel")
+                            .font(k.ty.text_xsmall_medium)
+                            .color(k.c.text_muted),
                     )
                     .child(
-                        Field::new()
-                            .label("SSH port")
-                            .control(tunnel_port.build(k).key("draft-tunnel-port"))
-                            .build(k),
+                        row()
+                            .w_full()
+                            .gap(10.0)
+                            .items_start()
+                            .child(col().grow(1.0).min_w(0.0).child(tunnel_host))
+                            .child(col().w(110.0).child(tunnel_port_field)),
                     )
-                    .child(
-                        TextField::new("SSH user", &tunnel.user)
-                            .placeholder("ssh user")
-                            .on_edit(|s: &mut State| {
-                                &mut s.dialog
-                                    .as_mut()
-                                    .expect("dialog open")
-                                    .tunnel
-                                    .as_mut()
-                                    .expect("tunnel enabled")
-                                    .user
-                            })
-                            .build(k)
-                            .key("draft-tunnel-user"),
-                    )
-                    .child(
-                        TextField::new("Key path", &tunnel.key_path)
-                            .placeholder("~/.ssh/id_ed25519")
-                            .on_edit(|s: &mut State| {
-                                &mut s.dialog
-                                    .as_mut()
-                                    .expect("dialog open")
-                                    .tunnel
-                                    .as_mut()
-                                    .expect("tunnel enabled")
-                                    .key_path
-                            })
-                            .build(k)
-                            .key("draft-tunnel-key"),
-                    ),
+                    .child(tunnel_user)
+                    .child(tunnel_key),
             );
         }
 
@@ -498,41 +742,20 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("draft-group"),
             )
             .child(
-                TextField::new("Host", &draft.host)
-                    .placeholder("localhost")
-                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").host)
-                    .build(k)
-                    .key("draft-host"),
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .child(col().grow(1.0).min_w(0.0).child(host_field))
+                    .child(col().w(110.0).child(port_field)),
             )
             .child(
-                Field::new()
-                    .label("Port")
-                    .control(port.build(k).key("draft-port"))
-                    .build(k),
-            )
-            .child(
-                TextField::new("User", &draft.user)
-                    .placeholder("postgres")
-                    .on_edit(|s: &mut State| &mut s.dialog.as_mut().expect("dialog open").user)
-                    .build(k)
-                    .key("draft-user"),
-            )
-            .child(
-                Field::new()
-                    .label("Password")
-                    .control(
-                        TextInput::new(&draft.password)
-                            .label("Password")
-                            .placeholder("Password")
-                            .width(None)
-                            .secure()
-                            .on_edit(|s: &mut State| {
-                                &mut s.dialog.as_mut().expect("dialog open").password
-                            })
-                            .build(k)
-                            .key("draft-password"),
-                    )
-                    .build(k),
+                row()
+                    .w_full()
+                    .gap(10.0)
+                    .items_start()
+                    .child(col().grow(1.0).min_w(0.0).child(user_field))
+                    .child(col().grow(1.0).min_w(0.0).child(password_field)),
             )
             .child(
                 TextField::new("Database", &draft.database)
@@ -558,11 +781,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
 
         let buttons = row()
-            .gap(8.0)
+            .gap(6.0)
             .justify_end()
             .child(
                 Button::new("Cancel")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut State| crate::close_dialog(s))
                     .build(k)
                     .key("dialog-cancel"),
@@ -570,6 +794,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 Button::new("Save")
                     .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
                     .disabled(!valid)
                     .on_press(|s: &mut State| crate::save_dialog(s))
                     .build(k)
@@ -578,6 +803,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 Button::new("Connect")
                     .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
                     .disabled(!valid)
                     .on_press(|s: &mut State| crate::connect_from_dialog(s))
                     .build(k)
@@ -587,6 +813,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Dialog::new("conn-dialog", title)
             .open(true)
             .close_button(false)
+            .width(440.0)
+            .fit()
+            .body_padded(true)
             .child(form)
             .footer(buttons)
             .on_close(|s: &mut State| crate::close_dialog(s))
@@ -603,7 +832,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         let options = ["csv", "json", "sql", "xlsx"];
         let mut form = col()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(
                 Select::new("export-format", &options)
                     .current(Some(format.extension()))
@@ -653,11 +882,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             );
         }
         let buttons = row()
-            .gap(8.0)
+            .gap(6.0)
             .justify_end()
             .child(
                 Button::new("Close")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut State| crate::close_export_dialog(s))
                     .build(k)
                     .key("export-close"),
@@ -665,6 +895,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 Button::new("Export")
                     .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
                     .disabled(path_empty || (needs_table && table_empty))
                     .on_press(|s: &mut State| crate::export_now(s))
                     .build(k)
@@ -673,6 +904,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Dialog::new("export-dialog", "Export data")
             .open(true)
             .close_button(false)
+            .width(440.0)
+            .fit()
+            .body_padded(true)
             .child(form)
             .footer(buttons)
             .on_close(|s: &mut State| crate::close_export_dialog(s))
@@ -735,7 +969,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .is_some_and(|mapping| mapping.iter().any(|entry| entry.target_column.is_some()));
         let mut form = col()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(
                 TextField::new("CSV file", &dialog.path)
                     .placeholder("/path/to/file.csv")
@@ -869,11 +1103,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         let can_run = !path_empty && dialog.target.is_some() && has_mapping;
         let buttons = row()
-            .gap(8.0)
+            .gap(6.0)
             .justify_end()
             .child(
                 Button::new("Close")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut State| crate::close_import_dialog(s))
                     .build(k)
                     .key("import-close"),
@@ -881,6 +1116,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 Button::new("Import")
                     .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
                     .disabled(!can_run)
                     .on_press(|s: &mut State| crate::run_import(s))
                     .build(k)
@@ -889,6 +1125,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Dialog::new("import-dialog", "Import CSV")
             .open(true)
             .close_button(false)
+            .width(480.0)
+            .fit()
+            .body_padded(true)
             .child(form)
             .footer(buttons)
             .on_close(|s: &mut State| crate::close_import_dialog(s))
@@ -974,11 +1213,12 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(table)
         };
         let buttons = row()
-            .gap(8.0)
+            .gap(6.0)
             .justify_end()
             .child(
                 Button::new("Close")
                     .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
                     .on_press(|s: &mut State| crate::close_history_dialog(s))
                     .build(k)
                     .key("history-close"),
@@ -986,6 +1226,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Dialog::new("history-dialog", "Query history")
             .open(true)
             .close_button(false)
+            .width(820.0)
+            .height(520.0)
+            .body_padded(true)
             .child(content)
             .footer(buttons)
             .on_close(|s: &mut State| crate::close_history_dialog(s))
@@ -994,7 +1237,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     if let Some(draft) = s.save_query_dialog.as_ref() {
         let name_empty = draft.name.text.trim().is_empty();
-        let form = col().w_full().gap(12.0).child(
+        let form = col().w_full().gap(10.0).child(
             TextField::new("Name", &draft.name)
                 .placeholder("Active users")
                 .on_edit(|s: &mut State| {
@@ -1020,6 +1263,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             .child(
                 Button::new("Save")
                     .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Regular)
                     .disabled(name_empty)
                     .on_press(|s: &mut State| crate::confirm_save_query(s))
                     .build(k)
@@ -1028,6 +1272,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         Dialog::new("save-query-dialog", "Save query")
             .open(true)
             .close_button(false)
+            .width(440.0)
+            .fit()
+            .body_padded(true)
             .child(form)
             .footer(buttons)
             .on_close(|s: &mut State| crate::cancel_save_query(s))
@@ -1042,11 +1289,23 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let running = matches!(tab.query, QueryState::Running(_));
     let active_id = tab.id.to_string();
     let strip = TabStrip::<State>::new("query-tabs", TabOrientation::Horizontal)
-        .tabs(
-            s.tabs.iter().map(|tab| {
-                TabItem::new(tab.id.to_string(), tab.title.clone()).closable(false)
-            }),
-        )
+        .tabs(s.tabs.iter().map(|tab| {
+            let mut item = TabItem::new(tab.id.to_string(), tab.title.clone()).closable(false);
+            if s.active_tab == Some(tab.id) {
+                let accent = k.c.text_accent;
+                item = item.decorate(move |slot, _| {
+                    slot.child(
+                        el()
+                            .absolute(0.0, 30.0)
+                            .w_full()
+                            .h(2.0)
+                            .fill(accent)
+                            .a11y_hidden(),
+                    )
+                });
+            }
+            item
+        }))
         .active(Some(active_id.as_str()))
         .on_select(|s: &mut State, id: &str, _: &mut Tx| {
             if let Ok(id) = id.parse() {
@@ -1055,13 +1314,19 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         })
         .trailing_action(
             Button::new("+")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut State| crate::new_query_tab(s))
                 .build(k)
                 .key("new-tab")
                 .help("New query tab"),
         )
         .trailing_width(32.0)
+        .row_height(32.0)
+        .tab_max_width(200.0)
+        .intrinsic_widths(true)
+        .tab_radius(k.radius.sm)
+        .fill(k.c.layer_01)
         .build(k);
     let editor = CodeEditor::new(&tab.edit)
         .key("query-editor")
@@ -1076,7 +1341,7 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             crate::completion_key(s, ev) || crate::format_key(s, ev)
         })
         .on_submit(|s: &mut State, _: &mut Tx| crate::run_query(s))
-        .height(160.0)
+        .height(190.0)
         .build(k);
 
     if let CompletionState::Open {
@@ -1107,6 +1372,7 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
             popup = popup.child(
                 Button::new(item.clone())
                     .variant(variant)
+                    .control_size(ControlSize::Regular)
                     .on_press(move |s: &mut State| crate::accept_completion(s, &value))
                     .build(k)
                     .key(format!("autocomplete-option-{item}"))
@@ -1119,11 +1385,16 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
     let mut toolbar = row()
         .key("query-toolbar")
         .w_full()
-        .gap(8.0)
+        .h(36.0)
+        .px(12.0)
+        .gap(4.0)
         .center_y()
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(
             Button::new("Run")
                 .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
                 .disabled(running)
                 .on_press(|s: &mut State| crate::run_query(s))
                 .build(k)
@@ -1131,7 +1402,8 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         )
         .child(
             Button::new("Format")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
                 .disabled(running)
                 .on_press(|s: &mut State| crate::format_query(s))
                 .build(k)
@@ -1139,7 +1411,8 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         )
         .child(
             Button::new("Close tab")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
                 .disabled(s.tabs.len() <= 1)
                 .on_press(|s: &mut State| {
                     if let Some(id) = s.active_tab {
@@ -1151,14 +1424,16 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         )
         .child(
             Button::new("History")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut State| crate::open_history_dialog(s))
                 .build(k)
                 .key("open-history"),
         )
         .child(
             Button::new("Save query")
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut State| crate::save_current_query(s))
                 .build(k)
                 .key("save-query"),
@@ -1167,24 +1442,13 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         toolbar = toolbar.child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
                 .on_press(|s: &mut State| crate::cancel_query(s))
                 .build(k)
                 .key("cancel-query"),
         );
     }
-    if !(matches!(tab.query, QueryState::Idle)
-        && matches!(s.browse, BrowseState::Loaded(_, _, _)))
-    {
-        let has_results = matches!(tab.query, QueryState::Results(_));
-        toolbar = toolbar.child(
-            Button::new("Export")
-                .variant(ButtonVariant::Neutral)
-                .disabled(!has_results)
-                .on_press(|s: &mut State| crate::open_export_dialog(s, ExportSource::Query))
-                .build(k)
-                .key("export"),
-        );
-    }
+    toolbar = toolbar.child(el().grow(1.0));
     if let QueryState::Results(result) = &tab.query {
         toolbar = toolbar.child(
             text(format!("{:.1} ms", result.execution_ms))
@@ -1192,28 +1456,97 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 .font(k.ty.mono)
                 .color(k.c.text_muted),
         );
+    } else if running {
+        toolbar = toolbar.child(
+            text("Running…")
+                .key("query-status")
+                .font(k.ty.mono)
+                .color(k.c.text_muted),
+        );
     }
+
+    let editor_block = col()
+        .w_full()
+        .gap(0.0)
+        .child(strip)
+        .child(toolbar)
+        .child(col().w_full().px(12.0).pt(8.0).pb(8.0).child(editor));
 
     let editor_area = col()
         .key("query-editor-area")
         .w_full()
-        .gap(8.0)
-        .child(strip)
-        .child(toolbar)
-        .child(editor);
+        .gap(0.0)
+        .child(editor_block);
+
+    let is_browse_loaded = matches!(s.browse, BrowseState::Loaded(_, _, _));
+    let has_results = matches!(tab.query, QueryState::Results(_));
+    let mut results_area = col()
+        .key("query-results")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(0.0);
+
+    if !(matches!(tab.query, QueryState::Idle) && is_browse_loaded) {
+        let count_label = match &tab.query {
+            QueryState::Results(result) if !result.columns.is_empty() => {
+                let n = result.rows.len();
+                format!("{n} {}", if n == 1 { "row" } else { "rows" })
+            }
+            QueryState::Results(result) if result.rows_affected > 0 => {
+                format!("{} rows affected", result.rows_affected)
+            }
+            QueryState::Results(_) => "Statement executed".into(),
+            QueryState::Running(_) => "Running…".into(),
+            QueryState::Error(_) => "Error".into(),
+            QueryState::Idle => String::new(),
+        };
+        let mut mini = row()
+            .key("results-toolbar")
+            .w_full()
+            .h(32.0)
+            .px(12.0)
+            .gap(6.0)
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted);
+        if !count_label.is_empty() {
+            mini = mini.child(
+                text(count_label)
+                    .key("query-row-count")
+                    .font(k.ty.mono)
+                    .color(k.c.text_muted),
+            );
+        }
+        mini = mini
+            .child(el().grow(1.0))
+            .child(
+                Button::new("Export")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Regular)
+                    .disabled(!has_results)
+                    .on_press(|s: &mut State| crate::open_export_dialog(s, ExportSource::Query))
+                    .build(k)
+                    .key("export"),
+            );
+        results_area = results_area.child(mini);
+    }
 
     let results_body = match &tab.query {
-        QueryState::Running(_) => row()
-            .key("query-loading")
-            .gap(8.0)
-            .center_y()
-            .child(Spinner::new().essential(true).build(k))
-            .child(text("Running query…").font(k.ty.body).color(k.c.text_muted)),
-        QueryState::Error(message) => text(message.clone())
-            .key("query-error")
-            .font(k.ty.body)
-            .color(k.c.danger.fg)
-            .wrap(),
+        QueryState::Running(_) => col().w_full().px(12.0).py(12.0).child(
+            row()
+                .key("query-loading")
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().essential(true).build(k))
+                .child(text("Running query…").font(k.ty.body).color(k.c.text_muted)),
+        ),
+        QueryState::Error(message) => col().w_full().px(12.0).py(12.0).child(
+            text(message.clone())
+                .key("query-error")
+                .font(k.ty.body)
+                .color(k.c.danger.fg)
+                .wrap(),
+        ),
         QueryState::Results(result) => {
             if result.columns.is_empty() {
                 let message = if result.rows_affected > 0 {
@@ -1221,33 +1554,31 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
                 } else {
                     "Statement executed".to_string()
                 };
-                text(message)
-                    .key("query-rows-affected")
-                    .font(k.ty.body)
-                    .color(k.c.text_muted)
+                col().w_full().px(12.0).py(12.0).child(
+                    text(message)
+                        .key("query-rows-affected")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                )
             } else {
                 results_grid(s, result, k)
             }
         }
         QueryState::Idle => {
             if matches!(s.browse, BrowseState::Hidden) {
-                text("Run a query to see results")
-                    .key("query-idle")
-                    .font(k.ty.body)
-                    .color(k.c.text_muted)
+                col().w_full().px(12.0).py(12.0).child(
+                    text("Run a query to see results")
+                        .key("query-idle")
+                        .font(k.ty.body)
+                        .color(k.c.text_muted),
+                )
             } else {
                 browse_pane(s, k)
             }
         }
     };
 
-    let results_area = col()
-        .key("query-results")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(8.0)
-        .child(results_body);
+    results_area = results_area.child(results_body);
 
     col()
         .key("query-pane")
@@ -1255,14 +1586,90 @@ fn query_pane(s: &State, k: &rune_kit::Kit, layer: &mut Vec<El>) -> El {
         .h_full()
         .min_w(0.0)
         .fill(k.c.bg_base)
-        .px(24.0)
-        .py(18.0)
-        .gap(12.0)
+        .gap(0.0)
         .child(editor_area)
+        .child(
+            el()
+                .w_full()
+                .h(1.0)
+                .fill(k.c.border_muted)
+                .a11y_hidden(),
+        )
         .child(results_area)
 }
 
+fn grid_style(k: &rune_kit::Kit) -> TableStyle {
+    let mut style = TableStyle::from_kit(k);
+    style.row_height = 26.0;
+    style.header_height = 28.0;
+    style.cell_pad = 10.0;
+    style.font = k.ty.text_xsmall;
+    style.header_font = k.ty.text_xsmall_medium;
+    style.rule = k.c.border_muted;
+    style.stripe = k.c.layer_01;
+    style
+}
+
+fn null_text(k: &rune_kit::Kit) -> El {
+    text("NULL")
+        .font(TextStyle {
+            italic: true,
+            ..k.ty.mono
+        })
+        .color(k.c.text_muted)
+        .nowrap()
+}
+
+static KEY_GLYPH: Icon = Icon {
+    name: "key",
+    view: 16.0,
+    body: r#"<circle cx="4.5" cy="8" r="2.5" stroke="currentColor"/><path d="M7 8H14M11.5 8V10.5M14 8V10" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+fn key_glyph(k: &rune_kit::Kit) -> El {
+    el()
+        .size(12.0, 12.0)
+        .center()
+        .a11y_hidden()
+        .child(icon(&KEY_GLYPH, k.text_size(10.0)).color(k.c.icon_accent))
+}
+
+fn grid_value_el(
+    display: &str,
+    is_null: bool,
+    color: rune::Color,
+    pk: bool,
+    k: &rune_kit::Kit,
+) -> El {
+    let font = if is_null {
+        TextStyle {
+            italic: true,
+            ..k.ty.mono
+        }
+    } else {
+        k.ty.mono
+    };
+    let content = text(display.to_string())
+        .font(font)
+        .color(color)
+        .truncate()
+        .shrink()
+        .min_w(0.0);
+    if pk {
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(key_glyph(k))
+            .child(content)
+    } else {
+        content
+    }
+}
+
 fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
+    let cell_k = k.clone();
     let mut table = Table::new(
         |s: &State| &s.current_tab().expect("state has an active tab").results_table,
         |s: &mut State| &mut s.current_tab_mut().expect("state has an active tab").results_table,
@@ -1278,7 +1685,9 @@ fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
         );
     }
     table
-        .cell(|s: &State, row_idx, column_id| {
+        .zebra(true)
+        .style(grid_style(k))
+        .cell(move |s: &State, row_idx, column_id| {
             let QueryState::Results(result) = &s.current_tab().expect("state has an active tab").query else {
                 return Cell::text("");
             };
@@ -1289,8 +1698,8 @@ fn results_grid(s: &State, result: &QueryResult, k: &rune_kit::Kit) -> El {
                 return Cell::text("");
             };
             match result.rows.get(row_idx).and_then(|row| row.get(column_idx)) {
-                None | Some(SqlValue::Null) => Cell::text("NULL").muted(),
-                Some(value) => Cell::text(format_value(value)),
+                None | Some(SqlValue::Null) => Cell::el(null_text(&cell_k)).label("NULL"),
+                Some(value) => Cell::text(format_value(value)).mono(),
             }
         })
         .build(s, k)
@@ -1316,9 +1725,20 @@ fn marked_for_delete(actions: &[EditAction], pk: &SqlValue) -> bool {
 fn browse_header(s: &State, heading: String, k: &rune_kit::Kit) -> El {
     let mut header = row()
         .key("browse-header")
+        .w_full()
+        .h(34.0)
+        .px(12.0)
         .gap(8.0)
         .center_y()
-        .child(text(heading).font(k.ty.ui).color(k.c.text_muted));
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
+        .child(
+            text(heading)
+                .font(k.ty.ui_compact)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
     if !matches!(s.browse, BrowseState::Hidden) && s.pk_column.is_empty() {
         header = header.child(
             text("read-only")
@@ -1327,46 +1747,54 @@ fn browse_header(s: &State, heading: String, k: &rune_kit::Kit) -> El {
                 .color(k.c.text_muted),
         );
     }
-    header.child(
-        Button::new("Add row")
-            .variant(ButtonVariant::Neutral)
-            .disabled(
-                s.pk_column.is_empty() || !matches!(s.browse, BrowseState::Loaded(_, _, _)),
-            )
-            .on_press(|s: &mut State| crate::add_pending_row(s))
-            .build(k)
-            .key("add-row"),
-    )
+    header
+        .child(el().grow(1.0))
+        .child(
+            Button::new("Add row")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Regular)
+                .disabled(
+                    s.pk_column.is_empty() || !matches!(s.browse, BrowseState::Loaded(_, _, _)),
+                )
+                .on_press(|s: &mut State| crate::add_pending_row(s))
+                .build(k)
+                .key("add-row"),
+        )
 }
 
 fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
     let shell = |heading: String| {
         col()
             .key("browse-pane")
+            .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .gap(12.0)
+            .gap(0.0)
             .child(browse_header(s, heading, k))
     };
     match &s.browse {
         BrowseState::Hidden => col().key("browse-pane"),
         BrowseState::Loading(target, _) => shell(format!("{}.{}", target.schema, target.name))
             .child(
-                row()
-                    .key("browse-loading")
-                    .gap(8.0)
-                    .center_y()
-                    .child(Spinner::new().essential(true).build(k))
-                    .child(text("Loading data…").font(k.ty.body).color(k.c.text_muted)),
+                col().w_full().px(12.0).py(12.0).child(
+                    row()
+                        .key("browse-loading")
+                        .gap(8.0)
+                        .center_y()
+                        .child(Spinner::new().essential(true).build(k))
+                        .child(text("Loading data…").font(k.ty.body).color(k.c.text_muted)),
+                ),
             ),
         BrowseState::Failed(target, message) => shell(format!("{}.{}", target.schema, target.name))
             .child(
-                text(message.clone())
-                    .key("browse-error")
-                    .font(k.ty.body)
-                    .color(k.c.danger.fg)
-                    .wrap(),
+                col().w_full().px(12.0).py(12.0).child(
+                    text(message.clone())
+                        .key("browse-error")
+                        .font(k.ty.body)
+                        .color(k.c.danger.fg)
+                        .wrap(),
+                ),
             ),
         BrowseState::Loaded(target, offset, page) => {
             let mut table = Table::new(
@@ -1382,10 +1810,12 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                 |_s: &State, row_idx| Cow::Owned(format!("row-{row_idx}")),
             )
             .key("browse-table")
+            .zebra(true)
+            .style(grid_style(k))
             .column(
                 TableColumn::new("__row", "#")
                     .label("Row")
-                    .width(64.0)
+                    .width(48.0)
                     .row_header(true),
             );
             for column in &page.result.columns {
@@ -1422,6 +1852,7 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                         let index = row_idx;
                         let button = Button::new("Delete row")
                             .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Regular)
                             .pressed(pending_delete)
                             .on_press(move |s: &mut State| crate::mark_row_delete(s, index))
                             .build(&cell_k)
@@ -1451,6 +1882,7 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     else {
                         return Cell::text("");
                     };
+                    let is_pk = editable && s.pk_column == column_id;
                     if editable && s.editing_cell == Some((row_idx, column_idx)) {
                         let editor = TextInput::new(&s.cell_edit)
                             .label(format!("Edit {column_id}"))
@@ -1478,19 +1910,18 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                             Some(value) => (format_value(value), false),
                         };
                         if !editable {
-                            return Cell::text(display);
+                            return if is_null {
+                                Cell::el(null_text(&cell_k)).label("NULL")
+                            } else {
+                                Cell::text(display).mono()
+                            };
                         }
                         let color = if is_null {
                             cell_k.c.text_muted
                         } else {
                             cell_k.c.warning.fg
                         };
-                        let content = text(display.clone())
-                            .font(cell_k.ty.body)
-                            .color(color)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0);
+                        let content = grid_value_el(&display, is_null, color, is_pk, &cell_k);
                         let target = el()
                             .key(format!("cell-{row_idx}-{column_id}"))
                             .w_full()
@@ -1536,9 +1967,9 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     };
                     if !editable {
                         return if is_null {
-                            Cell::text(display).muted()
+                            Cell::el(null_text(&cell_k)).label("NULL")
                         } else {
-                            Cell::text(display)
+                            Cell::text(display).mono()
                         };
                     }
                     let color = if pending_delete {
@@ -1550,12 +1981,7 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                     } else {
                         cell_k.c.text_base
                     };
-                    let content = text(display.clone())
-                        .font(cell_k.ty.body)
-                        .color(color)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0);
+                    let content = grid_value_el(&display, is_null, color, is_pk, &cell_k);
                     let target = el()
                         .key(format!("cell-{row_idx}-{column_id}"))
                         .w_full()
@@ -1583,17 +2009,42 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             let next_disabled = offset + crate::PAGE_SIZE >= page.total_rows;
             let pagination = row()
                 .key("browse-pagination")
-                .gap(8.0)
+                .w_full()
+                .h(32.0)
+                .px(12.0)
+                .gap(6.0)
                 .center_y()
+                .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
                 .child(
                     text(format!("{start}–{end} of {}", page.total_rows))
                         .key("browse-range")
-                        .font(k.ty.body)
+                        .font(k.ty.mono)
                         .color(k.c.text_muted),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Export")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .on_press(|s: &mut State| {
+                            crate::open_export_dialog(s, ExportSource::Browse)
+                        })
+                        .build(k)
+                        .key("export"),
+                )
+                .child(
+                    Button::new("Import")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
+                        .disabled(s.pk_column.is_empty())
+                        .on_press(|s: &mut State| crate::open_import_dialog(s))
+                        .build(k)
+                        .key("open-import"),
                 )
                 .child(
                     Button::new("Previous")
-                        .variant(ButtonVariant::Neutral)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
                         .disabled(prev_disabled)
                         .on_press(|s: &mut State| crate::browse_prev(s))
                         .build(k)
@@ -1601,28 +2052,12 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                 )
                 .child(
                     Button::new("Next")
-                        .variant(ButtonVariant::Neutral)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Regular)
                         .disabled(next_disabled)
                         .on_press(|s: &mut State| crate::browse_next(s))
                         .build(k)
                         .key("browse-next"),
-                )
-                .child(
-                    Button::new("Import")
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(s.pk_column.is_empty())
-                        .on_press(|s: &mut State| crate::open_import_dialog(s))
-                        .build(k)
-                        .key("open-import"),
-                )
-                .child(
-                    Button::new("Export")
-                        .variant(ButtonVariant::Neutral)
-                        .on_press(|s: &mut State| {
-                            crate::open_export_dialog(s, ExportSource::Browse)
-                        })
-                        .build(k)
-                        .key("export"),
                 );
 
             let mut pane = shell(format!("{}.{}", target.schema, target.name));
@@ -1653,24 +2088,30 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
                 }
                 let edit_bar = row()
                     .key("edit-bar")
-                    .gap(8.0)
+                    .w_full()
+                    .h(32.0)
+                    .px(12.0)
+                    .gap(6.0)
                     .center_y()
                     .child(
                         text(parts.join(", "))
                             .key("pending-count")
                             .font(k.ty.small_medium)
-                            .color(k.c.warning.fg),
+                            .color(k.c.warning.fg)
+                            .grow(1.0),
                     )
                     .child(
                         Button::new("Commit")
                             .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Regular)
                             .on_press(|s: &mut State| crate::commit_edits(s))
                             .build(k)
                             .key("commit-edits"),
                     )
                     .child(
                         Button::new("Rollback")
-                            .variant(ButtonVariant::Neutral)
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Regular)
                             .on_press(|s: &mut State| crate::rollback_edits(s))
                             .build(k)
                             .key("rollback-edits"),
@@ -1679,14 +2120,16 @@ fn browse_pane(s: &State, k: &rune_kit::Kit) -> El {
             }
             if let Some(message) = &s.edit_error {
                 pane = pane.child(
-                    text(message.clone())
-                        .key("edit-error")
-                        .font(k.ty.small)
-                        .color(k.c.danger.fg)
-                        .wrap(),
+                    col().w_full().px(12.0).pt(4.0).child(
+                        text(message.clone())
+                            .key("edit-error")
+                            .font(k.ty.small)
+                            .color(k.c.danger.fg)
+                            .wrap(),
+                    ),
                 );
             }
-            pane.child(grid).child(pagination)
+            pane.child(pagination).child(grid)
         }
     }
 }
@@ -1727,9 +2170,9 @@ fn erd_pane(s: &State, cx: &Cx<State>, k: &rune_kit::Kit) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_base)
-        .px(24.0)
-        .py(18.0)
-        .gap(12.0)
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
         .child(
             row()
                 .key("erd-header")

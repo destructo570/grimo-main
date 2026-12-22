@@ -2829,7 +2829,7 @@ fn main() {
         scenes: SCENES,
         setup: Some(setup),
         poll: Some(poll),
-        ..AppSpec::new("Rune Boilerplate", (1100.0, 700.0), init_state, view::view)
+        ..AppSpec::new("Rune Boilerplate", (1400.0, 900.0), init_state, view::view)
     });
 }
 
@@ -3101,7 +3101,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
+        let mut rt = Runtime::new(state, view::view, (1400.0, 900.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
         rt
@@ -3224,7 +3224,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(State::default(), view::view, (1100.0, 700.0), env);
+        let mut rt = Runtime::new(State::default(), view::view, (1400.0, 900.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
         click_key(&mut rt, "conn-1");
@@ -3268,7 +3268,7 @@ mod tests {
             system_dark: true,
             scale: 2.0,
         };
-        let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
+        let mut rt = Runtime::new(state, view::view, (1400.0, 900.0), env);
         rt.poll = Some(poll);
         rt.frame(0.0);
         click_key(&mut rt, "conn-2");
@@ -6492,7 +6492,7 @@ mod tests {
                 system_dark: false,
                 scale: 2.0,
             };
-            let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
+            let mut rt = Runtime::new(state, view::view, (1400.0, 900.0), env);
             rt.frame(0.0);
             let issues = rt.a11y_audit();
             assert!(
@@ -6521,7 +6521,7 @@ mod tests {
                 system_dark: true,
                 scale: 2.0,
             };
-            let mut rt = Runtime::new(state, view::view, (1100.0, 700.0), env);
+            let mut rt = Runtime::new(state, view::view, (1400.0, 900.0), env);
             rt.frame(0.0);
             let issues = rt.a11y_audit();
             assert!(issues.is_empty(), "scene {name}: {issues:?} a11y issues");
