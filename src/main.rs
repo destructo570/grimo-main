@@ -307,6 +307,8 @@ pub struct State {
     pub conn: ConnectionState,
     pub catalog: CatalogState,
     pub schema_tree: rune_kit::TreeModel<SchemaNode>,
+    pub sidebar_filter: TextEdit,
+    pub sidebar_filter_applied: String,
     pub erd: rune_kit::NodeGraphState,
     pub erd_open: bool,
     pub browse: BrowseState,
@@ -399,6 +401,8 @@ fn state_from(
         conn: ConnectionState::Disconnected,
         catalog: CatalogState::NotLoaded,
         schema_tree: rune_kit::TreeModel::new().key("schema-tree"),
+        sidebar_filter: TextEdit::default(),
+        sidebar_filter_applied: String::new(),
         erd: rune_kit::NodeGraphState::new(),
         erd_open: false,
         browse: BrowseState::Hidden,
@@ -501,9 +505,27 @@ fn setup(s: &mut State, waker: rune::Waker) {
     s.waker = Some(waker);
 }
 
+fn apply_sidebar_tree_filter(s: &mut State) {
+    let query = s.sidebar_filter.text.trim().to_lowercase();
+    if query.is_empty() {
+        s.schema_tree.clear_filter();
+    } else {
+        s.schema_tree.filter(|node| {
+            node.name.to_lowercase().contains(&query)
+                || node.label.to_lowercase().contains(&query)
+        });
+    }
+    s.sidebar_filter_applied = query;
+}
+
 pub fn poll(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     sync_import_preview(s);
     let mut changed = false;
+    let query = s.sidebar_filter.text.trim().to_lowercase();
+    if query != s.sidebar_filter_applied {
+        apply_sidebar_tree_filter(s);
+        changed = true;
+    }
     while let Ok(event) = s.events_rx.try_recv() {
         changed |= match event {
             AppEvent::Conn(event) => step_conn(s, event),
@@ -1685,6 +1707,7 @@ fn step_catalog(s: &mut State, event: CatalogEvent) -> bool {
         match &s.catalog {
             CatalogState::Loaded(snapshot) => {
                 s.schema_tree = build_schema_tree(&snapshot.catalog);
+                apply_sidebar_tree_filter(s);
             }
             _ => s.schema_tree.clear(),
         }
@@ -5487,6 +5510,51 @@ mod tests {
                 "missing conn-{id}"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_filter_narrows_connections_and_schema_tree() {
+        let mut state = State::default();
+        scene_connected_catalog(&mut state);
+        let mut rt = test_runtime(state);
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("sidebar-filter").is_some());
+        assert!(rt.find("conn-1").is_some());
+        assert!(rt.find("object:public:users").is_some());
+        assert!(rt.find("object:public:active_users").is_some());
+
+        replace_into(&mut rt, "sidebar-filter", "active");
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("conn-1").is_none(), "connection row filters by text");
+        assert!(rt.find("object:public:active_users").is_some());
+        assert!(rt.find("object:public:users").is_none());
+
+        replace_into(&mut rt, "sidebar-filter", "local");
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("conn-1").is_some(), "connection row matches host");
+        assert!(rt.find("object:public:active_users").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Command('a'),
+            mods: Mods::CMD,
+        });
+        rt.frame(1.0 / 60.0);
+        rt.key(KeyEvent {
+            key: Key::Backspace,
+            mods: Mods::default(),
+        });
+        for _ in 0..6 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.find("conn-1").is_some());
+        assert!(rt.find("object:public:users").is_some());
+        assert!(rt.find("object:public:active_users").is_some());
     }
 
     const DEFAULT_CA_BUNDLE: &str =

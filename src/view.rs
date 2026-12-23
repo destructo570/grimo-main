@@ -7,9 +7,10 @@ use std::collections::BTreeMap;
 use rune::{Align, Cx, El, Icon, KeyEvent, Side, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{
-    Button, ButtonVariant, Cell, CodeEditor, ControlSize, Dialog, Field, GraphNode, IconButton,
-    IconButtonVariant, NodeGraph, NodeRenderCtx, Select, Sidebar, SidebarRow, SidebarSection,
+    Button, ButtonVariant, Cell, CodeEditor, ControlSize, Dialog, Divider, Field, GraphNode,
+    IconButton, IconButtonVariant, NodeGraph, NodeRenderCtx, Select, Sidebar, SidebarRow,
     Spinner, Switch, Table, TableColumn, TableStyle, TabStrip, TextField, TextInput, Tree,
+    TreeItem, TreeStyle,
 };
 use rune_theme_opencode::icons;
 
@@ -20,7 +21,8 @@ use crate::model::{
     EditAction, QueryResult, QueryState, SqlValue, Tunnel,
 };
 use crate::{
-    CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode, State,
+    CompletionState, ExportSource, ExportStatus, ImportMenu, ImportStatus, SchemaNode,
+    SchemaNodeKind, State,
 };
 
 pub fn view(s: &State, cx: &mut Cx<State>) -> El {
@@ -59,21 +61,54 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     };
 
+    let connection_hue = |id: u64| match id % 5 {
+        0 => k.c.info.fg,
+        1 => k.c.success.fg,
+        2 => k.c.warning.fg,
+        3 => k.c.danger.fg,
+        _ => k.c.bg_accent,
+    };
+
+    let filter_query = s.sidebar_filter.text.trim().to_lowercase();
+    let matches_filter = |config: &ConnectionConfig| -> bool {
+        if filter_query.is_empty() {
+            return true;
+        }
+        config.name.to_lowercase().contains(&filter_query)
+            || config.host.to_lowercase().contains(&filter_query)
+            || config.port.to_string().contains(&filter_query)
+            || config.database.to_lowercase().contains(&filter_query)
+            || config
+                .group
+                .as_deref()
+                .is_some_and(|group| group.to_lowercase().contains(&filter_query))
+    };
+
     let conn_row = |config: &ConnectionConfig| {
         let id = config.id;
         let selected = s.selected == Some(id);
         let subtitle = match &config.tunnel {
             Some(Tunnel::Ssh { host, .. }) => {
-                format!("{}:{} via {}", config.host, config.port, host)
+                format!(
+                    "{}:{}/{} via {}",
+                    config.host, config.port, config.database, host
+                )
             }
-            None => format!("{}:{}", config.host, config.port),
+            None => format!("{}:{}/{}", config.host, config.port, config.database),
         };
-        let mut row = SidebarRow::new(config.name.clone())
+        SidebarRow::new(config.name.clone())
+            .avatar(
+                el()
+                    .size(3.0, 26.0)
+                    .offset(-5.0, 0.0)
+                    .radius(1.5)
+                    .fill(connection_hue(id.0))
+                    .a11y_hidden(),
+            )
             .subtitle(subtitle)
+            .badge("postgresql")
             .selected(selected)
-            .height(34.0)
-            .title_style(k.ty.ui_compact)
-            .subtitle_style(k.ty.small)
+            .height(40.0)
             .subtitle_color(if selected {
                 k.c.text_muted
             } else {
@@ -81,22 +116,18 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             })
             .on_select(move |s: &mut State, _: &mut Tx| s.selected = Some(id))
             .build(k)
-            .key(format!("conn-{}", id.0));
-        if selected {
-            row = row.fill(k.alpha(k.c.bg_accent, if k.dark { 0.3 } else { 0.16 }));
-        }
-        row
+            .key(format!("conn-{}", id.0))
     };
 
     let mut connection_actions = row()
         .key("connections-toolbar")
-        .w_full()
-        .gap(4.0)
+        .gap(0.0)
         .center_y()
         .child(
-            Button::new("Connect")
-                .variant(ButtonVariant::Submit)
+            IconButton::new(&icons::ENTER)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
+                .label("Connect")
                 .disabled(!crate::can_connect(s))
                 .on_press(|s: &mut State| crate::request_connect_selected(s))
                 .build(k)
@@ -105,7 +136,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     if matches!(s.conn, ConnectionState::Connected(_)) {
         connection_actions = connection_actions.child(
             IconButton::new(&icons::CIRCLE_BAN_SIGN)
-                .variant(IconButtonVariant::Ghost)
+                .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Regular)
                 .label("Disconnect")
                 .on_press(|s: &mut State| crate::request_disconnect(s))
@@ -117,7 +148,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         connection_actions = connection_actions
             .child(
                 IconButton::new(&icons::PENCIL_LINE)
-                    .variant(IconButtonVariant::Ghost)
+                    .variant(IconButtonVariant::GhostMuted)
                     .control_size(ControlSize::Regular)
                     .label("Edit")
                     .on_press(|s: &mut State| crate::open_edit_dialog(s))
@@ -134,22 +165,53 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .key("delete-connection"),
             );
     }
-    connection_actions = connection_actions
-        .child(el().grow(1.0))
-        .child(
-            IconButton::new(&icons::PLUS)
-                .variant(IconButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .label("New")
-                .on_press(|s: &mut State| crate::open_new_dialog(s))
-                .build(k)
-                .key("new-connection"),
-        );
+
+    let section_header =
+        |title: &str, label: &str, count: usize, actions: Option<El>| -> El {
+            let mut head = row()
+                .key("section-header")
+                .w_full()
+                .h(30.0)
+                .px(12.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(title.to_uppercase())
+                        .font(TextStyle {
+                            weight: 620.0,
+                            ..k.ty.text_xsmall_medium
+                        })
+                        .color(k.c.text_base)
+                        .a11y_hidden(),
+                )
+                .child(
+                    row()
+                        .key("count")
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(9.0)
+                        .fill(k.c.layer_02)
+                        .center()
+                        .a11y_hidden()
+                        .child(
+                            text(count.to_string())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted),
+                        ),
+                )
+                .child(el().grow(1.0).a11y_hidden());
+            if let Some(actions) = actions {
+                head = head.child(actions);
+            }
+            head.role("heading")
+                .label(label.to_owned())
+                .description(format!("{count} items"))
+        };
 
     let ungrouped: Vec<&ConnectionConfig> = s
         .conns
         .iter()
-        .filter(|config| config.group.is_none())
+        .filter(|config| config.group.is_none() && matches_filter(config))
         .collect();
     let mut groups: BTreeMap<&str, Vec<&ConnectionConfig>> = BTreeMap::new();
     for config in &s.conns {
@@ -157,21 +219,37 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             groups.entry(group).or_default().push(config);
         }
     }
-    let mut conn_sections = vec![
-        SidebarSection::new("Saved connections")
-            .key("saved-connections")
-            .count(ungrouped.len())
-            .rows(ungrouped.iter().map(|config| conn_row(config)))
-            .build(k),
-    ];
+    let mut saved = col()
+        .key("saved-connections")
+        .role("group")
+        .label("Saved connections")
+        .w_full()
+        .child(section_header(
+            "Saved",
+            "Saved connections",
+            ungrouped.len(),
+            Some(connection_actions),
+        ));
+    for config in &ungrouped {
+        saved = saved.child(conn_row(config));
+    }
+    let mut conn_sections = vec![saved];
     for (index, (group, conns)) in groups.iter().enumerate() {
-        conn_sections.push(
-            SidebarSection::new(*group)
-                .key(format!("saved-connections-group-{index}"))
-                .count(conns.len())
-                .rows(conns.iter().map(|config| conn_row(config)))
-                .build(k),
-        );
+        let visible: Vec<&ConnectionConfig> = conns
+            .iter()
+            .copied()
+            .filter(|config| matches_filter(config))
+            .collect();
+        let mut section = col()
+            .key(format!("saved-connections-group-{index}"))
+            .role("group")
+            .label((*group).to_owned())
+            .w_full()
+            .child(section_header(group, group, visible.len(), None));
+        for config in visible {
+            section = section.child(conn_row(config));
+        }
+        conn_sections.push(section);
     }
 
     let catalog_ready = matches!(s.conn, ConnectionState::Connected(_))
@@ -235,33 +313,46 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let schema_body = if matches!(s.conn, ConnectionState::Connected(_)) {
+        let object_count = match &s.catalog {
+            CatalogState::Loaded(snapshot) => snapshot
+                .catalog
+                .iter()
+                .map(|schema| schema.tables.len())
+                .sum(),
+            _ => 0,
+        };
         let mut schema = col()
             .key("schema-section")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .gap(6.0)
             .child(
-                row()
-                    .key("schema-header")
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text("Schema")
-                            .font(k.ty.ui_compact)
-                            .color(k.c.text_muted)
-                            .grow(1.0),
-                    ),
+                section_header("Schema", "Schema", object_count, None).key("schema-header"),
             );
         match &s.catalog {
             CatalogState::Loaded(_) => {
+                let mut style = TreeStyle::from_kit(&k);
+                style.row_height = 32.0;
+                style.indent = 16.0;
+                style.padding = 12.0;
+                style.guides = true;
+                style.guide = k.c.border_muted;
+                style.selected = k.c.pressed;
                 let tree = Tree::new(
                     |s: &State| &s.schema_tree,
                     |s: &mut State| &mut s.schema_tree,
                     |node: &SchemaNode| node.label.as_str(),
                 )
                 .name("Schema")
+                .style(style)
+                .row(|node, _| {
+                    let icon = match node.kind {
+                        SchemaNodeKind::Schema => &icons::FOLDER,
+                        SchemaNodeKind::Table => &icons::UNIFIED,
+                        SchemaNodeKind::View => &icons::FILE_DOCUMENT,
+                    };
+                    TreeItem::new(node.label.clone()).icon(icon)
+                })
                 .on_select(|s: &mut State, id: &str, _: &mut Tx| {
                     let target = {
                         let CatalogState::Loaded(snapshot) = &s.catalog else {
@@ -294,6 +385,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 schema = schema.child(
                     row()
                         .key("schema-loading")
+                        .w_full()
+                        .px(12.0)
+                        .py(6.0)
                         .gap(8.0)
                         .center_y()
                         .child(Spinner::new().essential(true).build(k))
@@ -308,6 +402,8 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 schema = schema.child(
                     text(message.clone())
                         .key("schema-error")
+                        .px(12.0)
+                        .py(6.0)
                         .font(k.ty.body)
                         .color(k.c.danger.fg)
                         .wrap(),
@@ -322,17 +418,21 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
 
     let mut saved_col = col()
         .key("saved-queries")
+        .role("group")
+        .label("Saved queries")
         .w_full()
-        .gap(4.0)
-        .child(
-            text("Saved queries")
-                .font(k.ty.ui_compact)
-                .color(k.c.text_muted),
-        );
+        .pt(8.0)
+        .child(section_header(
+            "Saved queries",
+            "Saved queries",
+            s.saved.len(),
+            None,
+        ));
     if s.saved.is_empty() {
         saved_col = saved_col.child(
             text("No saved queries")
                 .key("saved-empty")
+                .px(12.0)
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         );
@@ -343,12 +443,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             row()
                 .key(format!("saved-query-row-{id}"))
                 .w_full()
+                .px(12.0)
                 .gap(2.0)
                 .center_y()
                 .child(
                     SidebarRow::new(query.name.clone())
                         .subtitle(query.sql.clone())
-                        .height(34.0)
+                        .height(40.0)
                         .title_style(k.ty.ui_compact)
                         .subtitle_style(k.ty.small)
                         .on_select(move |s: &mut State, _: &mut Tx| {
@@ -369,33 +470,58 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
         );
     }
+    let divider = || {
+        row()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .child(Divider::horizontal().build(k))
+    };
     let mut sidebar_body = col()
         .key("sidebar-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(10.0)
-        .py(10.0)
-        .gap(10.0)
+        .py(12.0)
+        .gap(0.0)
         .child(
-            text("Connections")
-                .key("sidebar-title")
-                .font(k.ty.ui_compact)
-                .color(k.c.text_muted),
+            row().w_full().px(12.0).child(
+                Button::new("New Connection")
+                    .variant(ButtonVariant::Neutral)
+                    .icon(&icons::PLUS)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut State| crate::open_new_dialog(s))
+                    .build(k)
+                    .w_full()
+                    .key("new-connection"),
+            ),
         )
-        .child(connection_actions);
+        .child(
+            row().w_full().px(12.0).pt(10.0).child(
+                TextInput::new(&s.sidebar_filter)
+                    .label("Filter")
+                    .placeholder("Filter")
+                    .width(None)
+                    .on_edit(|s: &mut State| &mut s.sidebar_filter)
+                    .build(k)
+                    .key("sidebar-filter"),
+            ),
+        );
     for section in conn_sections {
         sidebar_body = sidebar_body.child(section);
     }
     if let Some(schema_body) = schema_body {
-        sidebar_body = sidebar_body.child(schema_body);
+        sidebar_body = sidebar_body.child(divider()).child(schema_body);
+    } else {
+        sidebar_body = sidebar_body.child(el().grow(1.0));
+        sidebar_body = sidebar_body.child(divider());
     }
     sidebar_body = sidebar_body.child(saved_col);
 
     let sidebar = Sidebar::new()
         .label("Saved connections")
-        .inset(10.0)
-        .row_height(34.0)
+        .inset(0.0)
+        .row_height(40.0)
         .body(sidebar_body)
         .build(k);
 
@@ -552,10 +678,9 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     col()
                         .key("connections-pane")
-                        .w(240.0)
+                        .w(280.0)
                         .h_full()
                         .fill(k.c.layer_01)
-                        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted)
                         .child(sidebar),
                 )
                 .child(main_pane),
